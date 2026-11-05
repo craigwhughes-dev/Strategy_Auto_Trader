@@ -30,7 +30,7 @@
     "enabled": true,
     "run_time": "04:00",
     "lookback_days": 14,
-    "client_id": 4
+    "client_id": 5
   },
   "universe_refresh": {
     "enabled": true
@@ -60,9 +60,9 @@
     "workers": 4
   },
   "execution": {
-    "capital_pot": 20000,
+    "capital_pot": 1600,
     "dry_run": false,
-    "real_money": false
+    "real_money": true
   },
   "tier_allocation": {
     "vxn_threshold": 23,
@@ -94,11 +94,11 @@
   "broker": {
     "provider": "t212",
     "t212": {
-      "environment": "demo"
+      "environment": "live"
     },
     "host": "127.0.0.1",
     "port": 4002,
-    "client_id": 1,
+    "client_id": 2,
     "expected_account": "DUR166977"
   }
 }
