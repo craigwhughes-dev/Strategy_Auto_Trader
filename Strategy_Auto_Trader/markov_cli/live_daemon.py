@@ -3098,9 +3098,13 @@ def main(argv: list[str] | None = None) -> int:
             had_error = False
             _any_market_open = True  # safe default if an exception hits before it's computed below
             try:
-                # Check IBKR data reconciliation (before overnight screening,
-                # so any corrected bars feed tonight's vol/top-K screening)
-                check_ibkr_data_reconciliation(config, daemon_state, logger)
+                # Check IBKR data reconciliation (before overnight screening, so any
+                # corrected bars feed tonight's vol/top-K screening) — but not before
+                # startup reconciliation has confirmed live positions against the
+                # broker. On a cold start (e.g. after an extended outage), this
+                # universe-wide bar fetch can run long; position safety comes first.
+                if dry_run or startup_reconciliation_done:
+                    check_ibkr_data_reconciliation(config, daemon_state, logger)
 
                 # Check overnight screening
                 check_overnight_screening(config, daemon_state, logger, tier_mode=args.tier_mode)
