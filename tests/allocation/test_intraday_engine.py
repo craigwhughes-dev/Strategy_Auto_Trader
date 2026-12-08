@@ -71,6 +71,77 @@ class TestDeadband:
             eng.tiers_vxn_deadband(np.array([20.0]), 26.0, 22.0)
 
 
+class TestDeadbandRealizedVol:
+    def test_reduces_to_nasdaq_deadband_when_ftse_vol_always_passes(self):
+        vxn = np.array([20.0, 23.0, 26.0, 27.0, 25.0, 22.0, 26.0])
+        ftse_vol = np.full(len(vxn), 0.01)
+        out = eng.tiers_vxn_deadband_realized_vol(vxn, ftse_vol, 22.0, 26.0, 0.20)
+        expected = np.where(eng.tiers_vxn_deadband(vxn, 22.0, 26.0) == 0, 0, 2)
+        assert out.tolist() == expected.tolist()
+
+    def test_falls_to_cash_when_nasdaq_out_and_ftse_vol_fails(self):
+        vxn = np.array([30.0])
+        ftse_vol = np.array([0.30])
+        assert eng.tiers_vxn_deadband_realized_vol(vxn, ftse_vol, 22.0, 26.0, 0.20).tolist() == [3]
+
+    def test_ftse_gate_only_consulted_when_nasdaq_deadband_is_out(self):
+        vxn = np.array([20.0])  # inside Nasdaq deadband
+        ftse_vol = np.array([0.30])  # would fail FTSE's own gate
+        assert eng.tiers_vxn_deadband_realized_vol(vxn, ftse_vol, 22.0, 26.0, 0.20).tolist() == [0]
+
+    def test_deadband_persistence_still_applies_to_the_nasdaq_leg(self):
+        vxn = np.array([20.0, 27.0, 25.0])  # enter, exit (above 26), stays out (band) despite 25<=26
+        ftse_vol = np.full(3, 0.30)  # FTSE gate fails throughout -> cash whenever Nasdaq is out
+        assert eng.tiers_vxn_deadband_realized_vol(vxn, ftse_vol, 22.0, 26.0, 0.20).tolist() == [0, 3, 3]
+
+
+class TestDeadbandRealizedVolDeadband:
+    def test_width_zero_equals_the_single_threshold_version(self):
+        vxn = np.array([30.0, 30.0, 30.0, 30.0, 30.0])
+        ftse_vol = np.array([0.10, 0.25, 0.30, 0.19, 0.05])
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.20)
+        expected = eng.tiers_vxn_deadband_realized_vol(vxn, ftse_vol, 22.0, 26.0, 0.20)
+        assert out.tolist() == expected.tolist()
+
+    def test_holds_ftse_position_while_inside_its_band(self):
+        vxn = np.full(7, 30.0)  # Nasdaq always out, so FTSE leg decides throughout
+        ftse_vol = np.array([0.10, 0.22, 0.28, 0.32, 0.26, 0.18, 0.28])
+        # enter <=0.20, exit >0.30: in at .10, still in at .22/.28 (band), out at .32, stays out
+        # at .26 (band), back in at .18, then .28 stays in (band, state carries)
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.30)
+        assert out.tolist() == [2, 2, 2, 3, 3, 2, 2]
+
+    def test_starts_in_cash_until_ftse_vol_first_qualifies(self):
+        vxn = np.full(3, 30.0)
+        ftse_vol = np.array([0.25, 0.25, 0.15])
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.30)
+        assert out.tolist() == [3, 3, 2]
+
+    def test_nan_ftse_vol_keeps_current_ftse_state(self):
+        vxn = np.full(5, 30.0)
+        ftse_vol = np.array([0.10, np.nan, np.nan, 0.35, np.nan])
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.30)
+        assert out.tolist() == [2, 2, 2, 3, 3]
+
+    def test_ftse_gate_only_consulted_when_nasdaq_deadband_is_out(self):
+        vxn = np.array([20.0])  # inside Nasdaq deadband
+        ftse_vol = np.array([0.90])  # would fail FTSE's own gate
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.30)
+        assert out.tolist() == [0]
+
+    def test_nasdaq_deadband_persistence_unaffected_by_ftse_leg(self):
+        vxn = np.array([20.0, 27.0, 25.0])  # enter, exit (above 26), stays out (band)
+        ftse_vol = np.full(3, 0.90)  # FTSE gate fails throughout
+        out = eng.tiers_vxn_deadband_realized_vol_deadband(vxn, ftse_vol, 22.0, 26.0, 0.20, 0.30)
+        assert out.tolist() == [0, 3, 3]
+
+    def test_inverted_ftse_band_rejected(self):
+        with pytest.raises(ValueError):
+            eng.tiers_vxn_deadband_realized_vol_deadband(
+                np.array([30.0]), np.array([0.10]), 22.0, 26.0, 0.30, 0.20
+            )
+
+
 class TestVvixDeadband:
     def test_vvix_above_threshold_forces_cash_even_when_vxn_says_nasdaq(self):
         vxn = np.array([20.0, 20.0, 20.0])
@@ -150,6 +221,74 @@ class TestVvixBanded:
         bad_pairs = (self.CALM, self.BASE, (22.0, 21.0))
         with pytest.raises(ValueError):
             eng.tiers_vxn_vvix_banded(np.array([20.0]), np.array([90.0]), self.EDGES, bad_pairs, self.BASE_BAND)
+
+
+class TestDailyRealizedVol:
+    def test_first_window_days_are_nan_not_backfilled(self):
+        rng = np.random.default_rng(0)
+        daily = rng.normal(0, 0.01, 50)
+        out = eng.daily_realized_vol(daily, window=20)
+        assert np.isnan(out[:20]).all()
+        assert not np.isnan(out[20:]).any()
+
+    def test_lag_means_value_on_day_t_uses_only_returns_through_t_minus_1(self):
+        daily = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.5])  # a spike on the LAST day only
+        out = eng.daily_realized_vol(daily, window=3)
+        # window=3 needs days 0..2 for a reading at index 2; the spike at index 5 must not
+        # appear until index 6, which does not exist here, so every computed value is 0.
+        assert np.nan_to_num(out, nan=0.0).tolist() == pytest.approx([0.0] * 6)
+
+    def test_future_values_do_not_change_past_output(self):
+        rng = np.random.default_rng(1)
+        daily = rng.normal(0, 0.01, 30)
+        out_full = eng.daily_realized_vol(daily, window=10)
+        mutated = daily.copy()
+        mutated[20:] = 5.0  # blow up everything from index 20 onward
+        out_mutated = eng.daily_realized_vol(mutated, window=10)
+        assert np.allclose(out_full[:20], out_mutated[:20], equal_nan=True)
+
+    def test_annualisation_matches_hand_computed_value(self):
+        daily = np.array([0.01, -0.01, 0.01, -0.01, 0.01])
+        out = eng.daily_realized_vol(daily, window=4)
+        expected = np.std(daily[:4], ddof=1) * np.sqrt(252)
+        assert out[4] == pytest.approx(expected)
+
+
+class TestRealizedVolForGrid:
+    def test_broadcasts_daily_value_onto_every_bar_of_that_day(self):
+        lr = _flat(6)
+        lr[:, 2] = [0.0, 0.01, -0.02, 0.01, 0.0, 0.03]  # FTSE column
+        inp = _inputs(lr, [0, 0, 1, 1, 2, 2])
+        out = eng.realized_vol_for_grid(inp, "FTSE", window=2)
+        day2 = out[4:6]
+        assert day2[0] == day2[1] and not np.isnan(day2[0])
+        assert np.isnan(out[0]) and np.isnan(out[1])  # day 0: no history yet
+
+
+class TestTiersVxnRealizedVol:
+    def test_nasdaq_wins_when_vxn_passes_regardless_of_ftse_vol(self):
+        vxn = np.array([15.0])
+        ftse_vol = np.array([99.0])
+        assert eng.tiers_vxn_realized_vol(vxn, ftse_vol, 18.0, 0.20).tolist() == [0]
+
+    def test_ftse_wins_when_vxn_fails_but_its_own_vol_passes(self):
+        vxn = np.array([25.0])
+        ftse_vol = np.array([0.10])
+        assert eng.tiers_vxn_realized_vol(vxn, ftse_vol, 18.0, 0.20).tolist() == [2]
+
+    def test_cash_when_neither_gate_passes(self):
+        vxn = np.array([25.0])
+        ftse_vol = np.array([0.30])
+        assert eng.tiers_vxn_realized_vol(vxn, ftse_vol, 18.0, 0.20).tolist() == [3]
+
+    def test_thresholds_are_inclusive(self):
+        assert eng.tiers_vxn_realized_vol(np.array([18.0, 99.0]), np.array([99.0, 0.20]), 18.0, 0.20).tolist() == [0, 2]
+
+    def test_nan_ftse_vol_never_qualifies(self):
+        assert eng.tiers_vxn_realized_vol(np.array([25.0]), np.array([np.nan]), 18.0, 0.20).tolist() == [3]
+
+    def test_nan_vxn_does_not_block_ftse_from_qualifying(self):
+        assert eng.tiers_vxn_realized_vol(np.array([np.nan]), np.array([0.10]), 18.0, 0.20).tolist() == [2]
 
 
 class TestSimulate:

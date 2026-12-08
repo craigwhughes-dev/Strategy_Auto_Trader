@@ -249,3 +249,93 @@ class TestAppStatusLatestIndicators:
         assert status["vvix_band"] == "stressed"
         assert status["decision"]["vvix_band"] == "base"
         assert status["tiers"][0]["enter_gate_value"] == 21.0
+
+
+class TestFtseVolGate:
+    """Tier 3's alternative gate (researched 2026-12-08, BACKTEST_LOG.md): ISF.L's own realized
+    vol, deadbanded, in place of VIX. Off by default (`ftse_vol_gate_enabled=False`) — these
+    tests exercise both the disabled (unchanged) path and the enabled path explicitly."""
+
+    def test_disabled_by_default_leaves_tier_3_on_vix(self):
+        m = _mgr(lower_tiers_enabled=True)
+        assert m.ftse_vol_gate_enabled is False
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=16.0, ftse_vol=0.10, verbose=False)
+        assert sig.tier == 3  # VIX 16 is between vix_tier1=15 and vix_tier2=17.5
+        assert sig.target_asset == "ISF.L"
+        assert "VIX=" in sig.reason  # ftse_vol never consulted
+
+    def test_lower_tiers_enabled_master_switch_still_wins_even_with_the_new_gate_on(self):
+        m = _mgr(lower_tiers_enabled=False, ftse_vol_gate_enabled=True)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.10, verbose=False)
+        assert sig.tier == 4
+
+    def test_enabled_gate_enters_ftse_when_vol_at_or_below_enter(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.50, verbose=False)
+        assert sig.tier == 3
+        assert sig.target_asset == "ISF.L"
+        assert "ftse_vol=" in sig.reason
+
+    def test_enabled_gate_rejects_ftse_when_vol_above_enter_and_not_held(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.55, verbose=False)
+        assert sig.tier == 4  # 0.55 > enter (0.50) and ISF.L not currently held
+
+    def test_enabled_gate_holds_ftse_inside_the_deadband_once_held(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        m.current_asset = "ISF.L"
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.55, verbose=False)
+        assert sig.tier == 3  # 0.55 is in the deadband (> enter, <= exit) but ISF.L is already held
+
+    def test_enabled_gate_exits_ftse_once_vol_exceeds_exit(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        m.current_asset = "ISF.L"
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.65, verbose=False)
+        assert sig.tier == 4
+        assert sig.target_asset == "CSH2.L"
+
+    def test_nasdaq_still_takes_priority_over_the_ftse_vol_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        sig = m.signal(date(2026, 1, 5), vxn=20.0, vix=None, ftse_vol=0.10, verbose=False)
+        assert sig.tier == 1  # VXN passes, cascade stops there regardless of the FTSE leg
+
+    def test_missing_ftse_vol_reading_does_not_pass_the_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=None, verbose=False)
+        assert sig.tier == 4
+        assert sig.target_asset == "CSH2.L"
+
+    def test_inverted_ftse_vol_band_rejected(self):
+        with pytest.raises(ValueError):
+            _mgr(ftse_vol_enter=0.60, ftse_vol_exit=0.50)
+
+    def test_thresholds_summary_reflects_the_enabled_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_window=5.0,
+                  ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        assert "realized-vol" in m.thresholds_summary()
+        assert "5d" in m.thresholds_summary()
+
+    def test_app_status_shows_the_realized_vol_tier_block_when_enabled(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_vol_gate_enabled=True, ftse_vol_enter=0.50, ftse_vol_exit=0.60)
+        m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ftse_vol=0.45, verbose=False)
+        status = m.app_status_dict()["tier_allocation"]
+        tier3 = next(t for t in status["tiers"] if t["tier_num"] == 3)
+        assert tier3["index"] == "FTSE_RV"
+        assert tier3["current_value"] == 0.45
+        assert tier3["passes"] is True
+
+    def test_from_config_accepts_the_new_keys(self):
+        m = MultiTierAllocationManager.from_config({
+            "ftse_vol_gate_enabled": True,
+            "ftse_vol_window": 5,
+            "ftse_vol_enter": 0.50,
+            "ftse_vol_exit": 0.60,
+        })
+        assert m.ftse_vol_gate_enabled is True
+        assert m.ftse_vol_window == 5.0
+        assert m.ftse_vol_enter == 0.50
+        assert m.ftse_vol_exit == 0.60
+
+    def test_from_config_rejects_wrong_type_for_the_new_bool_key(self):
+        with pytest.raises(ValueError):
+            MultiTierAllocationManager.from_config({"ftse_vol_gate_enabled": "yes"})

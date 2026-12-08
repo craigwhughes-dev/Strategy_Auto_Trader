@@ -99,6 +99,38 @@ def tiers_vix_only(vix: np.ndarray, cut_1: float, cut_2: float, cut_3: float) ->
     return tiers
 
 
+def daily_realized_vol(daily_log_ret: np.ndarray, window: int) -> np.ndarray:
+    """Rolling annualised stdev of a daily log-return series, lagged by one day so the value
+    known on day T only uses returns through day T-1's close (no look-ahead). The first
+    `window` days are NaN (not enough history yet) rather than back-filled with a full-sample
+    estimate — a full-sample fill would leak future data into the earliest days.
+    """
+    vol = pd.Series(daily_log_ret).rolling(window).std(ddof=1).to_numpy() * np.sqrt(252)
+    lagged = np.full(len(vol), np.nan)
+    lagged[1:] = vol[:-1]
+    return lagged
+
+
+def realized_vol_for_grid(inp: Inputs, asset: str, window: int) -> np.ndarray:
+    """Broadcast `asset`'s own rolling realized vol (see daily_realized_vol) onto the hourly
+    grid: every bar of day T carries the value known at T's start (through T-1's close)."""
+    daily_log_ret = np.bincount(inp.day_codes, weights=inp.log_ret[:, ASSETS.index(asset)], minlength=len(inp.days))
+    return daily_realized_vol(daily_log_ret, window)[inp.day_codes]
+
+
+def tiers_vxn_realized_vol(vxn: np.ndarray, ftse_vol: np.ndarray, vxn_cut: float, ftse_vol_cut: float) -> np.ndarray:
+    """Tier index per bar: 0 Nasdaq if VXN<=cut, else 2 FTSE if its own rolling realized vol
+    <=cut, else cash. Mirrors tiers_vxn_vix's cascade structure but swaps FTSE's gate variable
+    from VIX to FTSE's own realized volatility (VFTSE is unavailable; VIX was tried and
+    rejected twice as a proxy for FTSE's gate — see BACKTEST_LOG 2026-09-19/09-29). NaN never
+    qualifies, same convention as every gate in this module.
+    """
+    tiers = np.full(len(vxn), _CASH)
+    tiers[ftse_vol <= ftse_vol_cut] = 2
+    tiers[vxn <= vxn_cut] = 0
+    return tiers
+
+
 def _persistent_state(enter_mask: np.ndarray, exit_mask: np.ndarray, default: bool) -> np.ndarray:
     """Accumulate-based persistent binary state, shared by every VXN/VVIX gate in this module.
 
@@ -127,6 +159,41 @@ def tiers_vxn_deadband(vxn: np.ndarray, enter_at: float, exit_above: float) -> n
         raise ValueError(f"exit_above ({exit_above}) must be >= enter_at ({enter_at})")
     in_market = _persistent_state(vxn <= enter_at, vxn > exit_above, default=False)
     return np.where(in_market, 0, _CASH)
+
+
+def tiers_vxn_deadband_realized_vol(
+    vxn: np.ndarray, ftse_vol: np.ndarray, vxn_enter: float, vxn_exit: float, ftse_vol_cut: float
+) -> np.ndarray:
+    """Deployed Nasdaq VXN deadband (persistent, as tiers_vxn_deadband) with the else-branch
+    routed through FTSE's own realized-vol gate instead of straight to cash: Nasdaq if the
+    persistent VXN deadband says so, else FTSE if its own realized vol <=cut, else cash. This is
+    the composition the FTSE-realized-vol-gate sweep uses, since the deployed Nasdaq rule is
+    deadbanded, not a plain single threshold.
+    """
+    nasdaq = tiers_vxn_deadband(vxn, vxn_enter, vxn_exit) == 0
+    return np.where(nasdaq, 0, np.where(ftse_vol <= ftse_vol_cut, 2, _CASH))
+
+
+def tiers_vxn_deadband_realized_vol_deadband(
+    vxn: np.ndarray,
+    ftse_vol: np.ndarray,
+    vxn_enter: float,
+    vxn_exit: float,
+    ftse_enter: float,
+    ftse_exit: float,
+) -> np.ndarray:
+    """Like tiers_vxn_deadband_realized_vol, but the FTSE leg's own realized-vol gate is itself a
+    persistent deadband (enter FTSE when its vol <= ftse_enter, hold until it rises above
+    ftse_exit) instead of a single threshold -- the same whipsaw-damping mechanism the deployed
+    Nasdaq leg already uses, applied to the FTSE leg. ftse_exit == ftse_enter reduces this to
+    tiers_vxn_deadband_realized_vol exactly. NaN ftse_vol fires neither side of the band and so
+    keeps the current state, same convention as every deadband in this module.
+    """
+    if ftse_exit < ftse_enter:
+        raise ValueError(f"ftse_exit ({ftse_exit}) must be >= ftse_enter ({ftse_enter})")
+    nasdaq = tiers_vxn_deadband(vxn, vxn_enter, vxn_exit) == 0
+    ftse_in = _persistent_state(ftse_vol <= ftse_enter, ftse_vol > ftse_exit, default=False)
+    return np.where(nasdaq, 0, np.where(ftse_in, 2, _CASH))
 
 
 def load_vvix_daily() -> pd.Series:
