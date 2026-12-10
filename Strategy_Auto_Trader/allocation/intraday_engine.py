@@ -41,6 +41,9 @@ WINDOWS: dict[str, tuple[str | None, str | None]] = {
     "train": ("2007-11-20", "2019-12-31"),
     "test": ("2020-01-01", None),
     "morning_vix": ("2016-01-01", None),
+    # Coverage of the pixel-digitized FTSE IVI replica series (see ftse_ivi_for_grid) — not a
+    # train/test split, just the span where that signal exists at all.
+    "ivi_window": ("2020-06-30", "2026-06-30"),
 }
 
 
@@ -194,6 +197,53 @@ def tiers_vxn_deadband_realized_vol_deadband(
     nasdaq = tiers_vxn_deadband(vxn, vxn_enter, vxn_exit) == 0
     ftse_in = _persistent_state(ftse_vol <= ftse_enter, ftse_vol > ftse_exit, default=False)
     return np.where(nasdaq, 0, np.where(ftse_in, 2, _CASH))
+
+
+_FTSE_IVI_REPLICA_CSV = Path("data_synthetic/daily/ftse_ivi_chart_extract_2020_2026.csv")
+
+
+def load_ftse_ivi_replica_daily() -> pd.Series:
+    """FTSE 100 IVI (30-day implied vol) replica, 2020-06-30 to 2026-06-30, pixel-digitized from
+    the official FTSE Russell "FTSE 100 Implied Volatility Index" factsheet chart (IVUKX30,
+    as-at 2026-06-30) — not the real IVUKX30 series (no vendor access to its daily history; see
+    BACKTEST_LOG 2026-12-10). Calibration (axis gridlines + legend swatch colours) validated
+    against the factsheet's own annual-mean table: every calendar year's extracted mean is within
+    ~0.5 vol points of the published figure. Still only chart-resolution (~4-5 real days per
+    source pixel, linearly interpolated to daily) — fine for a regime-level gate, not for
+    day-exact timing. Outside 2020-06-30..2026-06-30 the index has no data at all (NaN), by
+    construction of the source chart; see `WINDOWS["ivi_window"]` for the matching backtest span.
+    """
+    df = pd.read_csv(_FTSE_IVI_REPLICA_CSV, index_col=0, parse_dates=True)
+    return df["ivi_30d"].sort_index()
+
+
+def ftse_ivi_for_grid(grid: pd.DatetimeIndex, daily: pd.Series | None = None) -> np.ndarray:
+    """Broadcast the FTSE IVI replica (see load_ftse_ivi_replica_daily) onto the hourly grid:
+    stamp each day's value at 16:35 UTC (just after the LSE close), then hold stale until the next
+    stamp — same ffill convention as vvix_for_grid. NaN before 2020-06-30 and strictly after the
+    series' last real date (ffill must not silently extrapolate a 6-year-old chart's last pixel
+    forward over the rest of the backtest)."""
+    if daily is None:
+        daily = load_ftse_ivi_replica_daily()
+    stamped = pd.Series(
+        daily.to_numpy(),
+        index=pd.DatetimeIndex([pd.Timestamp(d.date()).tz_localize("UTC") + pd.Timedelta(hours=16, minutes=35) for d in daily.index]),
+    ).sort_index()
+    out = stamped.reindex(grid, method="ffill").to_numpy().copy()
+    last_day = daily.index.max().normalize()
+    grid_day = grid.tz_convert(_LONDON).tz_localize(None).normalize()
+    out[grid_day > last_day] = np.nan
+    return out
+
+
+def tiers_vxn_deadband_ivi(vxn: np.ndarray, ivi: np.ndarray, vxn_enter: float, vxn_exit: float, ivi_cut: float) -> np.ndarray:
+    """Same cascade as tiers_vxn_deadband_realized_vol, but the FTSE leg is gated on the IVI
+    replica's level directly (already a 30-day forward-looking measure, so no rolling-window
+    lookback is applied the way realized vol needs one) instead of FTSE's own realized vol. NaN
+    (outside the replica's 2020-06-30..2026-06-30 coverage) never qualifies FTSE, same convention
+    as every gate in this module."""
+    nasdaq = tiers_vxn_deadband(vxn, vxn_enter, vxn_exit) == 0
+    return np.where(nasdaq, 0, np.where(ivi <= ivi_cut, 2, _CASH))
 
 
 def load_vvix_daily() -> pd.Series:

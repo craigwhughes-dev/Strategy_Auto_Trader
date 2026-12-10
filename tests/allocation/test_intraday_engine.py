@@ -291,6 +291,60 @@ class TestTiersVxnRealizedVol:
         assert eng.tiers_vxn_realized_vol(np.array([np.nan]), np.array([0.10]), 18.0, 0.20).tolist() == [2]
 
 
+class TestTiersVxnDeadbandIvi:
+    def test_reduces_to_nasdaq_deadband_when_ivi_always_passes(self):
+        vxn = np.array([20.0, 23.0, 26.0, 27.0, 25.0, 22.0, 26.0])
+        ivi = np.full(len(vxn), 5.0)
+        out = eng.tiers_vxn_deadband_ivi(vxn, ivi, 22.0, 26.0, 20.0)
+        expected = np.where(eng.tiers_vxn_deadband(vxn, 22.0, 26.0) == 0, 0, 2)
+        assert out.tolist() == expected.tolist()
+
+    def test_falls_to_cash_when_nasdaq_out_and_ivi_fails(self):
+        vxn = np.array([30.0])
+        ivi = np.array([30.0])
+        assert eng.tiers_vxn_deadband_ivi(vxn, ivi, 22.0, 26.0, 20.0).tolist() == [3]
+
+    def test_ivi_gate_only_consulted_when_nasdaq_deadband_is_out(self):
+        vxn = np.array([20.0])  # inside Nasdaq deadband
+        ivi = np.array([30.0])  # would fail the IVI gate
+        assert eng.tiers_vxn_deadband_ivi(vxn, ivi, 22.0, 26.0, 20.0).tolist() == [0]
+
+    def test_thresholds_are_inclusive(self):
+        vxn = np.array([30.0])
+        assert eng.tiers_vxn_deadband_ivi(vxn, np.array([20.0]), 22.0, 26.0, 20.0).tolist() == [2]
+
+    def test_nan_ivi_never_qualifies(self):
+        vxn = np.array([30.0])
+        assert eng.tiers_vxn_deadband_ivi(vxn, np.array([np.nan]), 22.0, 26.0, 20.0).tolist() == [3]
+
+
+class TestFtseIviForGrid:
+    def test_broadcasts_and_nans_outside_series_coverage(self):
+        daily = pd.Series([10.0, 20.0], index=pd.DatetimeIndex(["2020-06-30", "2020-07-01"]))
+        grid = pd.DatetimeIndex(
+            [
+                "2020-06-29 12:00",  # before coverage
+                "2020-06-30 20:00",  # after first stamp (16:35 UTC)
+                "2020-07-01 10:00",  # before second stamp, holds first value
+                "2020-07-01 20:00",  # after second stamp
+                "2020-07-02 00:00",  # strictly after last real date -> NaN, not ffilled forever
+            ],
+            tz="UTC",
+        )
+        out = eng.ftse_ivi_for_grid(grid, daily)
+        assert np.isnan(out[0])
+        assert out[1] == 10.0
+        assert out[2] == 10.0
+        assert out[3] == 20.0
+        assert np.isnan(out[4])
+
+    def test_loads_real_replica_file_with_expected_coverage(self):
+        daily = eng.load_ftse_ivi_replica_daily()
+        assert daily.index.min() == pd.Timestamp("2020-06-30")
+        assert daily.index.max() == pd.Timestamp("2026-06-30")
+        assert daily.notna().all()
+
+
 class TestSimulate:
     def _run(self, tiers, log_ret, day_codes, fill="same_bar", cost=0.0):
         return eng.simulate(_inputs(log_ret, day_codes), np.array(tiers), fill, cost)
