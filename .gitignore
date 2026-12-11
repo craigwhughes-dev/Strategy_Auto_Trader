@@ -26,6 +26,7 @@ logs/
 reports/
 state/
 config/generated/
+config/REAL_MONEY_CONFIRMED
 *.log
 *.err
 tmp_*

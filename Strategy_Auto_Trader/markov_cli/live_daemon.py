@@ -496,6 +496,18 @@ def release_process_lock(logger: logging.Logger) -> None:
         logger.error(f"Failed to release lock: {e}")
 
 
+def real_money_marker_present(config_dir: Path) -> bool:
+    """Whether this checkout has explicitly confirmed it may trade real money.
+
+    config/overnight_strategy.json is tracked by git and shared across checkouts (e.g. this one
+    and StrategyAutoTrader_Prod) — a real-money config change meant for one checkout can silently
+    reach another via a routine `git pull`, as happened 2026-12-11 (see CLAUDE.md/memory). This
+    marker file is deliberately untracked (gitignored) and per-checkout, so `execution.real_money`
+    alone is never enough to go live: each checkout must independently opt in on its own disk.
+    """
+    return (config_dir / "REAL_MONEY_CONFIRMED").exists()
+
+
 def validate_startup_environment(logger: logging.Logger) -> bool:
     """Validate that startup is possible. Fail loudly if not.
 
@@ -3049,6 +3061,19 @@ def main(argv: list[str] | None = None) -> int:
     else:
         broker_cfg = config.get("broker", {})
         real_money = bool(exec_cfg.get("real_money", False))
+        if real_money and not real_money_marker_present(CONFIG_DIR):
+            marker = CONFIG_DIR / "REAL_MONEY_CONFIRMED"
+            logger.critical(
+                f"execution.real_money is true but no marker file at {marker} — refusing "
+                "to start. This checkout's config/overnight_strategy.json is tracked by "
+                "git and shared across checkouts; a real-money config meant for one "
+                "checkout (e.g. a prod deploy) must not silently go live in another "
+                "(e.g. dev) just because it pulled the same commit. If this checkout is "
+                "genuinely meant to trade real money, create that file (contents don't "
+                "matter, it's never committed) and restart."
+            )
+            release_process_lock(logger)
+            return 1
         provider = broker_cfg.get("provider", "ibkr")
 
         if provider == "t212":

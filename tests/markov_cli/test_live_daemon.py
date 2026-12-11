@@ -3992,6 +3992,18 @@ def test_refresh_indicators_reads_ivi_when_configured(monkeypatch, tmp_path):
     mgr.set_indicator_readings.assert_called_once_with(vix=19.0, vxn=24.0, vvix=104.2, ivi=13.85)
 
 
+class TestRealMoneyMarker:
+    """Safety guard added 2026-12-11 after a prod-only real_money=true config change got
+    committed into the shared tracked config file and silently went live in another checkout."""
+
+    def test_absent_by_default(self, tmp_path):
+        assert live_daemon.real_money_marker_present(tmp_path) is False
+
+    def test_present_when_marker_file_exists(self, tmp_path):
+        (tmp_path / "REAL_MONEY_CONFIRMED").write_text("")
+        assert live_daemon.real_money_marker_present(tmp_path) is True
+
+
 class TestReadLatestIvi:
     def test_missing_path_returns_none(self):
         assert live_daemon.read_latest_ivi(None, mock.Mock()) is None
