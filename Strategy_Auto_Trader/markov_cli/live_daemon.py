@@ -2430,7 +2430,7 @@ def run_startup_reconciliation(
                 logger.error(f"Startup reconciliation: in-flight alert email failed: {e}")
         return False
 
-    logger.info(f"Startup reconciliation resolved: {outcome} — halt {'remains set' if outcome == 'mismatch' else 'cleared'}")
+    logger.info(f"Startup reconciliation resolved: {outcome} — halt {'cleared' if outcome == 'clean' else 'remains set'}")
 
     if marker is not None:
         # A market order can be accepted by IBKR moments before the client's
