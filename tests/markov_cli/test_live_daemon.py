@@ -3966,6 +3966,63 @@ def test_refresh_indicators_reads_all_three_without_deciding(monkeypatch):
     mgr._get_vxn_current.return_value = 24.0
     live_daemon.refresh_indicators(mgr, {}, mock.Mock())
 
-    mgr.set_indicator_readings.assert_called_once_with(vix=19.0, vxn=24.0, vvix=104.2)
+    mgr.set_indicator_readings.assert_called_once_with(vix=19.0, vxn=24.0, vvix=104.2, ivi=None)
     mgr.rebalance.assert_not_called()
     mgr.signal.assert_not_called()
+
+
+def test_refresh_indicators_reads_ivi_when_configured(monkeypatch, tmp_path):
+    import pandas as pd
+
+    from Strategy_Auto_Trader.allocation.index_feed import IndexFeed
+
+    bar = pd.DataFrame({"Close": [104.2]}, index=pd.DatetimeIndex([pd.Timestamp("2026-10-30 18:00", tz="UTC")]))
+    monkeypatch.setattr(live_daemon, "_VVIX_DISPLAY_FEED", IndexFeed("VVIX"))
+    monkeypatch.setattr("Strategy_Auto_Trader.quant_hmm.sentiment.fetch_vvix_hourly_raw", lambda: bar)
+    monkeypatch.setattr(live_daemon, "update_vvix_band", lambda *a, **k: "base")
+
+    csv_path = tmp_path / "history.csv"
+    csv_path.write_text("timestamp,vftse,error\n2026-12-10T21:52:11,13.85,\n")
+
+    mgr = mock.Mock()
+    mgr._get_vix_current.return_value = 19.0
+    mgr._get_vxn_current.return_value = 24.0
+    live_daemon.refresh_indicators(mgr, {}, mock.Mock(), {"ivi_replica_csv_path": str(csv_path)})
+
+    mgr.set_indicator_readings.assert_called_once_with(vix=19.0, vxn=24.0, vvix=104.2, ivi=13.85)
+
+
+class TestReadLatestIvi:
+    def test_missing_path_returns_none(self):
+        assert live_daemon.read_latest_ivi(None, mock.Mock()) is None
+
+    def test_missing_file_returns_none_and_warns(self, tmp_path):
+        logger = mock.Mock()
+        result = live_daemon.read_latest_ivi(str(tmp_path / "nope.csv"), logger)
+        assert result is None
+        logger.warning.assert_called_once()
+
+    def test_reads_last_row(self, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text(
+            "timestamp,vftse,error\n"
+            "2026-12-09T18:00:00,12.50,\n"
+            "2026-12-10T21:52:11,13.85,\n"
+        )
+        assert live_daemon.read_latest_ivi(str(csv_path), mock.Mock()) == 13.85
+
+    def test_skips_trailing_error_row(self, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text(
+            "timestamp,vftse,error\n"
+            "2026-12-09T18:00:00,12.50,\n"
+            "2026-12-10T18:00:00,,fetch failed\n"
+        )
+        assert live_daemon.read_latest_ivi(str(csv_path), mock.Mock()) == 12.50
+
+    def test_no_usable_rows_returns_none_and_warns(self, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text("timestamp,vftse,error\n2026-12-10T18:00:00,,fetch failed\n")
+        logger = mock.Mock()
+        assert live_daemon.read_latest_ivi(str(csv_path), logger) is None
+        logger.warning.assert_called_once()

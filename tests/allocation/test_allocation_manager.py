@@ -339,3 +339,102 @@ class TestFtseVolGate:
     def test_from_config_rejects_wrong_type_for_the_new_bool_key(self):
         with pytest.raises(ValueError):
             MultiTierAllocationManager.from_config({"ftse_vol_gate_enabled": "yes"})
+
+
+class TestFtseIviGate:
+    """Tier 3's second alternative gate (researched 2026-12-10/11): FTSE's IVI, deadbanded like the
+    realized-vol gate. Off by default (`ftse_ivi_gate_enabled=False`) and mutually exclusive with
+    `ftse_vol_gate_enabled`. Mirrors TestFtseVolGate."""
+
+    def test_disabled_by_default_leaves_tier_3_on_vix(self):
+        m = _mgr(lower_tiers_enabled=True)
+        assert m.ftse_ivi_gate_enabled is False
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=16.0, ivi=10.0, verbose=False)
+        assert sig.tier == 3  # VIX 16 is between vix_tier1=15 and vix_tier2=17.5
+        assert sig.target_asset == "ISF.L"
+        assert "VIX=" in sig.reason  # ivi never consulted
+
+    def test_lower_tiers_enabled_master_switch_still_wins_even_with_the_new_gate_on(self):
+        m = _mgr(lower_tiers_enabled=False, ftse_ivi_gate_enabled=True)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=10.0, verbose=False)
+        assert sig.tier == 4
+
+    def test_enabled_gate_enters_ftse_when_ivi_at_or_below_enter(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=20.0, verbose=False)
+        assert sig.tier == 3
+        assert sig.target_asset == "ISF.L"
+        assert "ivi=" in sig.reason
+
+    def test_enabled_gate_rejects_ftse_when_ivi_above_enter_and_not_held(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=25.0, verbose=False)
+        assert sig.tier == 4  # 25 > enter (20) and ISF.L not currently held
+
+    def test_enabled_gate_holds_ftse_inside_the_deadband_once_held(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        m.current_asset = "ISF.L"
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=25.0, verbose=False)
+        assert sig.tier == 3  # 25 is in the deadband (> enter, <= exit) but ISF.L is already held
+
+    def test_enabled_gate_exits_ftse_once_ivi_exceeds_exit(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        m.current_asset = "ISF.L"
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=31.0, verbose=False)
+        assert sig.tier == 4
+        assert sig.target_asset == "CSH2.L"
+
+    def test_nasdaq_still_takes_priority_over_the_ivi_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        sig = m.signal(date(2026, 1, 5), vxn=20.0, vix=None, ivi=10.0, verbose=False)
+        assert sig.tier == 1  # VXN passes, cascade stops there regardless of the FTSE leg
+
+    def test_missing_ivi_reading_does_not_pass_the_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        sig = m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=None, verbose=False)
+        assert sig.tier == 4
+        assert sig.target_asset == "CSH2.L"
+
+    def test_inverted_ivi_band_rejected(self):
+        with pytest.raises(ValueError):
+            _mgr(ivi_enter=30.0, ivi_exit=20.0)
+
+    def test_both_alternative_gates_enabled_rejected(self):
+        with pytest.raises(ValueError):
+            _mgr(ftse_vol_gate_enabled=True, ftse_ivi_gate_enabled=True)
+
+    def test_thresholds_summary_reflects_the_enabled_gate(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        assert "FTSE IVI" in m.thresholds_summary()
+
+    def test_app_status_shows_the_ivi_tier_block_when_enabled(self):
+        m = _mgr(lower_tiers_enabled=True, ftse_ivi_gate_enabled=True, ivi_enter=20.0, ivi_exit=30.0)
+        m.signal(date(2026, 1, 5), vxn=30.0, vix=None, ivi=15.0, verbose=False)
+        status = m.app_status_dict()["tier_allocation"]
+        tier3 = next(t for t in status["tiers"] if t["tier_num"] == 3)
+        assert tier3["index"] == "FTSE_IVI"
+        assert tier3["current_value"] == 15.0
+        assert tier3["passes"] is True
+
+    def test_ivi_current_shown_regardless_of_gate_state(self):
+        """The dashboard shows today's IVI reading next to VIX/VXN even while the gate is off."""
+        m = _mgr(lower_tiers_enabled=True)
+        assert m.ftse_ivi_gate_enabled is False
+        m.signal(date(2026, 1, 5), vxn=30.0, vix=16.0, verbose=False)
+        m.set_indicator_readings(vix=16.0, vxn=30.0, vvix=90.0, ivi=13.85)
+        status = m.app_status_dict()["tier_allocation"]
+        assert status["ivi_current"] == 13.85
+
+    def test_from_config_accepts_the_new_keys(self):
+        m = MultiTierAllocationManager.from_config({
+            "ftse_ivi_gate_enabled": True,
+            "ivi_enter": 20.0,
+            "ivi_exit": 30.0,
+        })
+        assert m.ftse_ivi_gate_enabled is True
+        assert m.ivi_enter == 20.0
+        assert m.ivi_exit == 30.0
+
+    def test_from_config_rejects_wrong_type_for_the_new_bool_key(self):
+        with pytest.raises(ValueError):
+            MultiTierAllocationManager.from_config({"ftse_ivi_gate_enabled": "yes"})

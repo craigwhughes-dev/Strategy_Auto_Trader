@@ -23,6 +23,7 @@
       }
     }
   },
+  "ivi_replica_csv_path": "C:/Users/Craig/.claude/skills/Build_IVI_VFTSE_Replica/history.csv",
   "overnight_run_time": "02:00",
   "overnight_timezone": "Europe/London",
   "reconciliation_run_time": "21:30",

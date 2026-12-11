@@ -13,12 +13,18 @@ Tier 1 (VXN ≤ gate to enter, held until VXN > exit gate): Nasdaq/EQGB.L (growt
     daemon never passing `vvix_band` (or always passing "base") reproduces the pre-VVIX behavior
     exactly — this is a strict superset, not a replacement.
 Tier 2 (VIX ≤ vix_tier1): VUSA (balanced)
-Tier 3 (vix_tier1 < VIX ≤ vix_tier2): ISF.L (defensive). An alternative gate is available but
-    OFF by default (`ftse_vol_gate_enabled=False`): ISF.L's own rolling realized volatility,
-    deadbanded like tier 1 (enter ≤ ftse_vol_enter, hold until > ftse_vol_exit), researched
-    2026-12-08 (BACKTEST_LOG.md, N=5d/50-60% found). This class only applies the deadband to a
-    caller-supplied `ftse_vol` reading — it does not fetch ISF.L history or compute the rolling
-    vol itself. Still gated by `lower_tiers_enabled` either way.
+Tier 3 (vix_tier1 < VIX ≤ vix_tier2): ISF.L (defensive). Two alternative gates are available,
+    mutually exclusive, both OFF by default (plain VIX is what's live):
+    - `ftse_vol_gate_enabled=False`: ISF.L's own rolling realized volatility, deadbanded like tier 1
+      (enter ≤ ftse_vol_enter, hold until > ftse_vol_exit), researched 2026-12-08 (BACKTEST_LOG.md,
+      N=5d/50-60% found).
+    - `ftse_ivi_gate_enabled=False`: the FTSE 100 Implied Volatility Index (IVI), same deadband
+      shape (enter ≤ ivi_enter, hold until > ivi_exit), researched 2026-12-10/11 against a
+      chart-digitized historical replica (`allocation/intraday_engine.py`); whether that transfers
+      to the user's own live IVI replica (`Build_IVI_VFTSE_Replica/history.csv`) is still
+      undecided, hence OFF.
+    This class only applies the deadband to a caller-supplied `ftse_vol`/`ivi` reading — it does
+    not fetch ISF.L history or IVI itself. Still gated by `lower_tiers_enabled` either way.
 Tier 4 (otherwise): CSH2.L (money-market)
 
 All thresholds and the VIX/VXN refresh timing come from the `tier_allocation` section of
@@ -49,8 +55,9 @@ _NUMBER_KEYS = frozenset({
     "vvix_edge_low", "vvix_edge_high", "vvix_confirm_days",
     "vxn_calm_enter", "vxn_calm_exit", "vxn_stressed_enter", "vxn_stressed_exit",
     "min_hold_gbp", "ftse_vol_window", "ftse_vol_enter", "ftse_vol_exit",
+    "ivi_enter", "ivi_exit",
 })
-_BOOL_KEYS = frozenset({"lower_tiers_enabled", "ftse_vol_gate_enabled"})
+_BOOL_KEYS = frozenset({"lower_tiers_enabled", "ftse_vol_gate_enabled", "ftse_ivi_gate_enabled"})
 _CONFIG_KEYS = _NUMBER_KEYS | _BOOL_KEYS
 
 TIER_ASSETS = {1: "EQGB.L", 2: "VUSA", 3: "ISF.L", 4: "CSH2.L"}
@@ -136,6 +143,9 @@ class MultiTierAllocationManager:
         ftse_vol_window: float = 5.0,
         ftse_vol_enter: float = 0.50,
         ftse_vol_exit: float = 0.60,
+        ftse_ivi_gate_enabled: bool = False,
+        ivi_enter: float = 20.0,
+        ivi_exit: float = 30.0,
     ):
         """Initialize allocation manager.
 
@@ -180,6 +190,13 @@ class MultiTierAllocationManager:
             ftse_vol_enter / ftse_vol_exit: tier 3's (enter, exit) realized-vol deadband pair when
                 `ftse_vol_gate_enabled` is True. Enter ISF.L when ftse_vol <= ftse_vol_enter; once
                 held, stay until ftse_vol > ftse_vol_exit. Unused when the gate is disabled.
+            ftse_ivi_gate_enabled: when True, tier 3 (ISF.L) is gated on a caller-supplied FTSE IVI
+                reading (deadbanded by ivi_enter/ivi_exit) instead of VIX. Mutually exclusive with
+                `ftse_vol_gate_enabled` — both True raises. Default False reproduces the
+                pre-existing VIX-gated tier 3 exactly, same as `ftse_vol_gate_enabled`.
+            ivi_enter / ivi_exit: tier 3's (enter, exit) IVI deadband pair when
+                `ftse_ivi_gate_enabled` is True. Enter ISF.L when ivi <= ivi_enter; once held, stay
+                until ivi > ivi_exit. Unused when the gate is disabled.
         """
         if min_hold_gbp <= 0:
             raise ValueError(f"min_hold_gbp ({min_hold_gbp}) must be > 0")
@@ -209,6 +226,10 @@ class MultiTierAllocationManager:
             raise ValueError(f"vxn_stressed_exit ({vxn_stressed_exit}) must be >= vxn_stressed_enter ({vxn_stressed_enter})")
         if ftse_vol_exit < ftse_vol_enter:
             raise ValueError(f"ftse_vol_exit ({ftse_vol_exit}) must be >= ftse_vol_enter ({ftse_vol_enter})")
+        if ivi_exit < ivi_enter:
+            raise ValueError(f"ivi_exit ({ivi_exit}) must be >= ivi_enter ({ivi_enter})")
+        if ftse_vol_gate_enabled and ftse_ivi_gate_enabled:
+            raise ValueError("ftse_vol_gate_enabled and ftse_ivi_gate_enabled cannot both be True")
         self.vxn_threshold = vxn_threshold
         self.vxn_exit_threshold = vxn_exit_threshold
         self.vix_tier1 = vix_tier1
@@ -227,6 +248,9 @@ class MultiTierAllocationManager:
         self.ftse_vol_window = ftse_vol_window
         self.ftse_vol_enter = ftse_vol_enter
         self.ftse_vol_exit = ftse_vol_exit
+        self.ftse_ivi_gate_enabled = ftse_ivi_gate_enabled
+        self.ivi_enter = ivi_enter
+        self.ivi_exit = ivi_exit
         self.current_asset = "VUSA"  # Default starting position
         self.current_price = None  # Snapshot of entry price for tracking
         self.last_rebalance_date = None
@@ -243,6 +267,7 @@ class MultiTierAllocationManager:
         self._last_vix = None
         self._last_vxn = None
         self._last_ftse_vol = None
+        self._last_ivi = None
         self._last_vvix_band = "base"
         self._last_tier_num = None
         self._last_target_asset = None  # Target asset selected by last signal
@@ -252,7 +277,7 @@ class MultiTierAllocationManager:
         self._data_outage = False  # both indices lost for longer than the outage limit
         # Latest indicator readings for the dashboard, refreshed outside the decision cycle
         # (live_daemon.refresh_indicators). Display only — never read by signal evaluation.
-        self._indicators: dict = {"vix": None, "vxn": None, "vvix": None, "ftse_vol": None, "as_of": None}
+        self._indicators: dict = {"vix": None, "vxn": None, "vvix": None, "ftse_vol": None, "ivi": None, "as_of": None}
         self.outage_limit_hours = index_max_outage_seconds / 3600
 
     @classmethod
@@ -284,6 +309,12 @@ class MultiTierAllocationManager:
         held = self.current_asset if current_asset is None else current_asset
         return self.ftse_vol_exit if held == "ISF.L" else self.ftse_vol_enter
 
+    def _ivi_gate(self, current_asset: str | None = None) -> float:
+        """IVI level tier 3 must satisfy right now, deadband style — mirrors `_ftse_vol_gate`
+        exactly. Only meaningful when `ftse_ivi_gate_enabled` is True."""
+        held = self.current_asset if current_asset is None else current_asset
+        return self.ivi_exit if held == "ISF.L" else self.ivi_enter
+
     def thresholds_summary(self) -> str:
         if not self.lower_tiers_enabled:
             lower = "S&P/FTSE tiers OFF"
@@ -291,6 +322,9 @@ class MultiTierAllocationManager:
             lower = (f"S&P VIX<={self.vix_tier1:g}; "
                      f"FTSE realized-vol enter<={self.ftse_vol_enter:.0%}/exit>{self.ftse_vol_exit:.0%} "
                      f"({self.ftse_vol_window:g}d)")
+        elif self.ftse_ivi_gate_enabled:
+            lower = (f"S&P VIX<={self.vix_tier1:g}; "
+                     f"FTSE IVI enter<={self.ivi_enter:g}/exit>{self.ivi_exit:g}")
         else:
             lower = f"S&P VIX<={self.vix_tier1:g}; FTSE VIX<={self.vix_tier2:g}"
         vvix_note = (
@@ -316,6 +350,13 @@ class MultiTierAllocationManager:
         if not self.ftse_vol_gate_enabled:
             return "disabled by config (ftse_vol_gate_enabled=false)"
         return f"ftse_vol={ftse_vol:.2%} vs gate={gate:.0%}" if ftse_vol is not None else "FTSE realized vol unavailable"
+
+    def _ivi_tier_detail(self, ivi: float | None, gate: float) -> str:
+        if not self.lower_tiers_enabled:
+            return "disabled by config (lower_tiers_enabled=false)"
+        if not self.ftse_ivi_gate_enabled:
+            return "disabled by config (ftse_ivi_gate_enabled=false)"
+        return f"ivi={ivi:.2f} vs gate={gate:.2f}" if ivi is not None else "FTSE IVI unavailable"
 
     def _nasdaq_pair(self, vvix_band: str) -> tuple[float, float]:
         """(enter, exit) VXN pair for the given confirmed VVIX band. 'base' always reproduces the
@@ -361,6 +402,7 @@ class MultiTierAllocationManager:
         verbose: bool = True,
         force_tier1: bool = False,
         ftse_vol: float | None = None,
+        ivi: float | None = None,
     ) -> AllocationSignal:
         """Compute daily allocation decision.
 
@@ -384,6 +426,9 @@ class MultiTierAllocationManager:
             ftse_vol: ISF.L's own rolling realized vol (annualised fraction, e.g. 0.50 = 50%), only
                 consulted when `ftse_vol_gate_enabled` is True. Default None is a no-op whenever
                 the gate is disabled (the default) — this class never fetches or computes it.
+            ivi: FTSE IVI reading, only consulted when `ftse_ivi_gate_enabled` is True. Default
+                None is a no-op whenever the gate is disabled (the default) — this class never
+                fetches or computes it.
 
         Returns:
             AllocationSignal with tier, target asset, and rebalance decision
@@ -406,7 +451,13 @@ class MultiTierAllocationManager:
         )
         if force_tier1:
             tier1_detail += " (crash-recovery override forced)"
-        if self.ftse_vol_gate_enabled:
+        if self.ftse_ivi_gate_enabled:
+            ivi_gate = self._ivi_gate()
+            tier3 = (3, "ISF.L", "Defensive", "FTSE_IVI",
+                     ivi, ivi_gate,
+                     self.lower_tiers_enabled and ivi is not None and ivi <= ivi_gate,
+                     self._ivi_tier_detail(ivi, ivi_gate))
+        elif self.ftse_vol_gate_enabled:
             ftse_gate = self._ftse_vol_gate()
             tier3 = (3, "ISF.L", "Defensive", "FTSE_RV",
                      ftse_vol, ftse_gate,
@@ -455,6 +506,7 @@ class MultiTierAllocationManager:
         self._last_vix = vix
         self._last_vxn = vxn
         self._last_ftse_vol = ftse_vol
+        self._last_ivi = ivi
         self._last_vvix_band = vvix_band
         self._last_tier_num = tier
         self._last_target_asset = target_asset
@@ -485,6 +537,7 @@ class MultiTierAllocationManager:
         logger=None,
         force_tier1: bool = False,
         ftse_vol: float | None = None,
+        ivi: float | None = None,
     ) -> list[AllocationOrder]:
         """Generate rebalance orders if target tier differs from current.
 
@@ -500,6 +553,8 @@ class MultiTierAllocationManager:
             force_tier1: see `signal()`. Default False is a no-op.
             ftse_vol: see `signal()`. Default None is a no-op whenever `ftse_vol_gate_enabled`
                 is False (the default).
+            ivi: see `signal()`. Default None is a no-op whenever `ftse_ivi_gate_enabled` is False
+                (the default).
 
         Returns:
             List of AllocationOrder (sell current + buy target, or empty if no rebalance needed)
@@ -516,7 +571,7 @@ class MultiTierAllocationManager:
         # call) so it lands right next to the resulting order, not 10-20s earlier
         # across an unrelated price-fetch gap.
         signal = self.signal(today, vxn, vix, vvix_band=vvix_band, logger=log, force_tier1=force_tier1,
-                              ftse_vol=ftse_vol)
+                              ftse_vol=ftse_vol, ivi=ivi)
 
         return self._rebalance_tiers(today, signal, current_price, allocatable_cash, positions, log)
 
@@ -727,6 +782,7 @@ class MultiTierAllocationManager:
             "vix": self._last_vix,
             "vxn": self._last_vxn,
             "ftse_vol": self._last_ftse_vol,
+            "ivi": self._last_ivi,
             "vvix_band": self._last_vvix_band,
             "tier_num": self._last_tier_num,
             "target_asset": self._last_target_asset,
@@ -740,6 +796,7 @@ class MultiTierAllocationManager:
         self._last_vix = data.get("vix")
         self._last_vxn = data.get("vxn")
         self._last_ftse_vol = data.get("ftse_vol")
+        self._last_ivi = data.get("ivi")
         self._last_vvix_band = data.get("vvix_band", "base")
         self._last_tier_num = data.get("tier_num")
         self._last_target_asset = data.get("target_asset")
@@ -750,13 +807,13 @@ class MultiTierAllocationManager:
         self._tier_active_since = date.fromisoformat(tier_active_since) if tier_active_since else self._last_signal_date
 
     def set_indicator_readings(self, vix: float | None, vxn: float | None, vvix: float | None,
-                                ftse_vol: float | None = None) -> None:
-        """Record the latest completed-bar VIX/VXN/VVIX (and, optionally, FTSE realized vol) for
-        app_status.json. Display only: the decision path keeps its own `_last_vix`/`_last_vxn`/
-        `_last_ftse_vol` from the reading it acted on. `ftse_vol` defaults None — no existing
-        caller needs to change to keep working."""
+                                ftse_vol: float | None = None, ivi: float | None = None) -> None:
+        """Record the latest completed-bar VIX/VXN/VVIX (and, optionally, FTSE realized vol / IVI)
+        for app_status.json. Display only: the decision path keeps its own `_last_vix`/`_last_vxn`/
+        `_last_ftse_vol`/`_last_ivi` from the reading it acted on. `ftse_vol`/`ivi` default None —
+        no existing caller needs to change to keep working."""
         from datetime import datetime, timezone
-        self._indicators = {"vix": vix, "vxn": vxn, "vvix": vvix, "ftse_vol": ftse_vol,
+        self._indicators = {"vix": vix, "vxn": vxn, "vvix": vvix, "ftse_vol": ftse_vol, "ivi": ivi,
                              "as_of": datetime.now(timezone.utc).isoformat()}
 
     def _display_band(self, daemon_state: dict | None) -> str:
@@ -787,6 +844,24 @@ class MultiTierAllocationManager:
             "enabled": self.lower_tiers_enabled,
             "current_value": ftse_vol,
             "passes": self.lower_tiers_enabled and ftse_vol is not None and ftse_vol <= gate,
+        }
+
+    def _ivi_tier_status(self) -> dict:
+        """Tier-3 app_status.json block for the IVI gate variant. Only called when
+        `ftse_ivi_gate_enabled` is True."""
+        ivi = self._indicators.get("ivi") if self._indicators.get("ivi") is not None else self._last_ivi
+        gate = self._ivi_gate()
+        return {
+            "tier_num": 3,
+            "asset": "ISF.L",
+            "label": "Defensive" + ("" if self.lower_tiers_enabled else " (disabled)"),
+            "index": "FTSE_IVI",
+            "gate_value": gate,
+            "enter_gate_value": self.ivi_enter,
+            "exit_gate_value": self.ivi_exit,
+            "enabled": self.lower_tiers_enabled,
+            "current_value": ivi,
+            "passes": self.lower_tiers_enabled and ivi is not None and ivi <= gate,
         }
 
     def app_status_dict(self, daemon_state: dict | None = None) -> dict:
@@ -833,7 +908,8 @@ class MultiTierAllocationManager:
                     "passes": (self.lower_tiers_enabled and vix is not None
                                and vix <= self.vix_tier1),
                 },
-                (self._ftse_vol_tier_status() if self.ftse_vol_gate_enabled else {
+                (self._ivi_tier_status() if self.ftse_ivi_gate_enabled
+                 else self._ftse_vol_tier_status() if self.ftse_vol_gate_enabled else {
                     "tier_num": 3,
                     "asset": "ISF.L",
                     "label": "Defensive" + ("" if self.lower_tiers_enabled else " (disabled)"),
@@ -855,9 +931,11 @@ class MultiTierAllocationManager:
                 },
             ]
 
+            ivi_now = ind["ivi"] if ind["ivi"] is not None else self._last_ivi
             tier_allocation = {
                 "vix_current": vix,
                 "vxn_current": vxn,
+                "ivi_current": ivi_now,
                 "vvix_band": band,
                 "indicators_as_of": ind["as_of"],
                 "decision": {

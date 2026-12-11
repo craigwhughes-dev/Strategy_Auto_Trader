@@ -1581,6 +1581,7 @@ def process_cycle(
                         vvix_band=vvix_band,
                         logger=logger,
                         force_tier1=force_tier1,
+                        ivi=read_latest_ivi(config.get("ivi_replica_csv_path"), logger),
                     )
                     daemon_state["tier_allocation_last"] = allocation_mgr.to_persisted_dict()
                     save_daemon_state(daemon_state)
@@ -2837,14 +2838,48 @@ def update_vvix_band(
 _VVIX_DISPLAY_FEED = None
 
 
-def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logger) -> None:
-    """Keep the dashboard's VIX / VXN / VVIX current, independent of the decision cycle.
+def read_latest_ivi(csv_path: str | None, logger: logging.Logger) -> float | None:
+    """Latest FTSE IVI reading from the user's own live replica (`Build_IVI_VFTSE_Replica/history.csv`,
+    a separate checkout — a daily scheduled task appends one row/day, no IBKR call involved here).
+
+    Display/gate input only, read fresh each call (the file is tiny — one row/day). Returns None
+    (logging a warning) if `csv_path` is unset, the file is missing, or the last usable row can't
+    be parsed — None is a safe no-op everywhere this feeds into (dashboard shows "-", the gate
+    itself defaults off and treats a missing reading as "don't enter").
+    """
+    if not csv_path:
+        return None
+    import csv
+    try:
+        with open(csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError as e:
+        logger.warning(f"IVI replica: could not read {csv_path}: {e}")
+        return None
+    for row in reversed(rows):
+        if row.get("error"):
+            continue
+        raw = row.get("vftse")
+        if not raw:
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            continue
+    logger.warning(f"IVI replica: no usable row found in {csv_path}")
+    return None
+
+
+def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logger, config: dict | None = None) -> None:
+    """Keep the dashboard's VIX / VXN / VVIX / IVI current, independent of the decision cycle.
 
     Runs every main-loop poll at any hour, including after the London close, through the US session
     and its settlement, so the readings follow every completed US hourly bar and end the day on the
     official closes. Reads only: no signal evaluation, no orders. VIX/VXN go through the allocator's
     own IndexFeeds (TTL-cached, so this just keeps them warm for the next decision). VVIX's hourly
     reading is display only; its band still comes from settled daily closes via `update_vvix_band`.
+    IVI comes from `read_latest_ivi` against `config["ivi_replica_csv_path"]` — None (and the
+    dashboard shows "-") whenever that key is absent, same as an unset config leaves it today.
     """
     global _VVIX_DISPLAY_FEED
     from ..allocation.index_feed import IndexFeed
@@ -2854,11 +2889,12 @@ def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logge
     vix = allocation_mgr._get_vix_current(fetch_vix_hourly_raw)
     vxn = allocation_mgr._get_vxn_current(fetch_vxn_hourly_raw)
     vvix = _VVIX_DISPLAY_FEED.current(fetch_vvix_hourly_raw)
+    ivi = read_latest_ivi((config or {}).get("ivi_replica_csv_path"), logger)
     update_vvix_band(
         daemon_state, allocation_mgr.vvix_edge_low, allocation_mgr.vvix_edge_high,
         n_confirm=allocation_mgr.vvix_confirm_days, logger=logger,
     )
-    allocation_mgr.set_indicator_readings(vix=vix, vxn=vxn, vvix=vvix)
+    allocation_mgr.set_indicator_readings(vix=vix, vxn=vxn, vvix=vvix, ivi=ivi)
 
 
 def process_manual_commands_wrapper(config: dict, portfolio: object, broker: object, logger: logging.Logger, daemon_state: dict) -> None:
@@ -3262,7 +3298,7 @@ def main(argv: list[str] | None = None) -> int:
                 # runs in market hours. Read-only: no signals, no orders.
                 if allocation_mgr is not None:
                     try:
-                        refresh_indicators(allocation_mgr, daemon_state, logger)
+                        refresh_indicators(allocation_mgr, daemon_state, logger, config)
                     except Exception as e:
                         logger.error(f"Indicator refresh failed: {e}", exc_info=True)
 
