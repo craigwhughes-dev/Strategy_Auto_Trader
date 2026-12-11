@@ -73,6 +73,13 @@ CREATE_SCHEDULED_TASK_PROD.ps1
 CREATE_NIGHTLY_RESTART_TASKS_PROD.ps1
 _task_prod.xml
 
+# Per-checkout live trading config (real_money, broker env, capital_pot,
+# client ids). Untracked since 2026-12-11: real_money startup is gated by
+# the untracked REAL_MONEY_CONFIRMED marker (see live_daemon.py
+# real_money_marker_present), so this file no longer needs to be tracked
+# to keep one checkout's live settings from reaching another via git pull.
+config/overnight_strategy.json
+
 # Local tier-strategy analysis work (2026-09-20): review docs, validation modules, scripts and their tests
 STRATEGY_REVIEW.md
 STRATEGY_REVIEW_PANEL_CRITIQUE.md
