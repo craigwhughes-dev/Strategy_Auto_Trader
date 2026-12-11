@@ -318,6 +318,62 @@ class TestTiersVxnDeadbandIvi:
         assert eng.tiers_vxn_deadband_ivi(vxn, np.array([np.nan]), 22.0, 26.0, 20.0).tolist() == [3]
 
 
+class TestTiersVxnDeadbandIviDeadband:
+    def test_width_zero_equals_the_single_threshold_version(self):
+        vxn = np.array([30.0, 30.0, 30.0, 30.0, 30.0])
+        ivi = np.array([10.0, 25.0, 30.0, 19.0, 5.0])
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 20.0)
+        expected = eng.tiers_vxn_deadband_ivi(vxn, ivi, 22.0, 26.0, 20.0)
+        assert out.tolist() == expected.tolist()
+
+    def test_holds_ftse_position_while_inside_its_band(self):
+        vxn = np.full(7, 30.0)  # Nasdaq always out, so FTSE leg decides throughout
+        ivi = np.array([10.0, 22.0, 28.0, 32.0, 26.0, 18.0, 28.0])
+        # enter <=20, exit >30: in at 10, still in at 22/28 (band), out at 32, stays out
+        # at 26 (band), back in at 18, then 28 stays in (band, state carries)
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [2, 2, 2, 3, 3, 2, 2]
+
+    def test_starts_in_cash_until_ivi_first_qualifies(self):
+        vxn = np.full(3, 30.0)
+        ivi = np.array([25.0, 25.0, 15.0])
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [3, 3, 2]
+
+    def test_nan_ivi_forces_cash_not_held_state(self):
+        # Differs from the realized-vol deadband's NaN-holds-state convention -- see docstring.
+        vxn = np.full(5, 30.0)
+        ivi = np.array([10.0, np.nan, np.nan, 35.0, np.nan])
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [2, 3, 3, 3, 3]
+
+    def test_ivi_gate_only_consulted_when_nasdaq_deadband_is_out(self):
+        vxn = np.array([20.0])  # inside Nasdaq deadband
+        ivi = np.array([90.0])  # would fail IVI's own gate
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [0]
+
+    def test_nasdaq_deadband_persistence_unaffected_by_ivi_leg(self):
+        vxn = np.array([20.0, 27.0, 25.0])  # enter, exit (above 26), stays out (band)
+        ivi = np.full(3, 90.0)  # IVI gate fails throughout
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [0, 3, 3]
+
+    def test_inverted_ivi_band_rejected(self):
+        with pytest.raises(ValueError):
+            eng.tiers_vxn_deadband_ivi_deadband(
+                np.array([30.0]), np.array([10.0]), 22.0, 26.0, 30.0, 20.0
+            )
+
+    def test_nan_forces_cash_even_after_ftse_was_held(self):
+        # Unlike the realized-vol deadband, NaN here must NOT persist a held FTSE position --
+        # ftse_ivi_for_grid uses NaN to mean "coverage ended", not "no update this bar".
+        vxn = np.full(4, 30.0)
+        ivi = np.array([10.0, 10.0, np.nan, np.nan])
+        out = eng.tiers_vxn_deadband_ivi_deadband(vxn, ivi, 22.0, 26.0, 20.0, 30.0)
+        assert out.tolist() == [2, 2, 3, 3]
+
+
 class TestFtseIviForGrid:
     def test_broadcasts_and_nans_outside_series_coverage(self):
         daily = pd.Series([10.0, 20.0], index=pd.DatetimeIndex(["2020-06-30", "2020-07-01"]))

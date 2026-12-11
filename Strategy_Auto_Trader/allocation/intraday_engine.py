@@ -246,6 +246,38 @@ def tiers_vxn_deadband_ivi(vxn: np.ndarray, ivi: np.ndarray, vxn_enter: float, v
     return np.where(nasdaq, 0, np.where(ivi <= ivi_cut, 2, _CASH))
 
 
+def tiers_vxn_deadband_ivi_deadband(
+    vxn: np.ndarray,
+    ivi: np.ndarray,
+    vxn_enter: float,
+    vxn_exit: float,
+    ivi_enter: float,
+    ivi_exit: float,
+) -> np.ndarray:
+    """Like tiers_vxn_deadband_ivi, but the FTSE leg's own IVI gate is itself a persistent deadband
+    (enter FTSE when IVI <= ivi_enter, hold until it rises above ivi_exit) instead of a single
+    threshold -- the same whipsaw-damping mechanism the deployed Nasdaq leg already uses, and that
+    tiers_vxn_deadband_realized_vol_deadband already applies to the realized-vol version of this
+    FTSE leg. Adopted deliberately even though the chart-digitized IVI replica shows almost no
+    flipping at a single threshold (4 bar-level flips across the whole backtest, see BACKTEST_LOG)
+    -- that low flip count is itself an artifact of the replica's ~4-5-day-per-pixel smoothing, and
+    a real daily IVUKX feed is expected to move faster, so the deadband is kept as a standing
+    design choice rather than conditioned on what this one synthetic series happens to show.
+    ivi_exit == ivi_enter reduces this to tiers_vxn_deadband_ivi exactly, EXCEPT for one deliberate
+    difference: here NaN always forces cash rather than holding the prior state.
+    tiers_vxn_deadband_realized_vol_deadband holds state through NaN because realized_vol_for_grid
+    is only ever NaN during startup warm-up; ftse_ivi_for_grid is also NaN permanently after the
+    replica's coverage ends (by design, so ffill cannot extrapolate a static chart forward), so
+    holding state there would silently keep a FTSE position open forever past the last real
+    reading -- exactly what ftse_ivi_for_grid's own no-extrapolation guard exists to prevent.
+    """
+    if ivi_exit < ivi_enter:
+        raise ValueError(f"ivi_exit ({ivi_exit}) must be >= ivi_enter ({ivi_enter})")
+    nasdaq = tiers_vxn_deadband(vxn, vxn_enter, vxn_exit) == 0
+    ftse_in = _persistent_state(ivi <= ivi_enter, ivi > ivi_exit, default=False) & ~np.isnan(ivi)
+    return np.where(nasdaq, 0, np.where(ftse_in, 2, _CASH))
+
+
 def load_vvix_daily() -> pd.Series:
     """Real Cboe VVIX (vol-of-VIX) daily closes, Yahoo ``^VVIX`` 2007-01-03+.
 
