@@ -81,7 +81,10 @@
     "vxn_calm_exit": 26,
     "vxn_stressed_enter": 21,
     "vxn_stressed_exit": 22,
-    "min_hold_gbp": 10
+    "min_hold_gbp": 10,
+    "ftse_ivi_gate_enabled": true,
+    "ivi_enter": 20,
+    "ivi_exit": 30
   },
   "crash_recovery_override": {
     "enabled": true,
