@@ -1593,7 +1593,7 @@ def process_cycle(
                         vvix_band=vvix_band,
                         logger=logger,
                         force_tier1=force_tier1,
-                        ivi=read_latest_ivi(config.get("ivi_replica_csv_path"), logger),
+                        ivi=get_current_ivi(config, daemon_state, logger),
                     )
                     daemon_state["tier_allocation_last"] = allocation_mgr.to_persisted_dict()
                     save_daemon_state(daemon_state)
@@ -2882,6 +2882,82 @@ def read_latest_ivi(csv_path: str | None, logger: logging.Logger) -> float | Non
     return None
 
 
+_IVI_LIVE_FETCH_TIMEOUT_SECONDS = 240
+
+
+def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | None:
+    """One live FTSE IVI reading via the vendored replica (Strategy_Auto_Trader/ivi/),
+    run in its own subprocess -- mirrors _run_ibkr_data_reconcile_subprocess's isolation:
+    keeps this ib_async connection off the daemon process's own event loop/connection,
+    and off the main loop's thread for the minutes a full option-chain fetch can take.
+
+    Returns None (logging a warning) on any failure -- callers fall back to the daily
+    history.csv reading via read_latest_ivi rather than blocking the gate on this.
+    """
+    import socket
+
+    broker_cfg = config.get("broker", {})
+    host = broker_cfg.get("host", "127.0.0.1")
+    port = int(broker_cfg.get("port", 4002))
+    try:
+        with socket.create_connection((host, port), timeout=5):
+            pass
+    except OSError as exc:
+        logger.warning(f"IVI live fetch: TWS/Gateway not reachable at {host}:{port} — {exc}")
+        return None
+
+    cmd = [sys.executable, "-m", "Strategy_Auto_Trader.markov_cli.ivi_fetch"]
+    try:
+        result = subprocess.run(
+            cmd, cwd=ROOT, timeout=_IVI_LIVE_FETCH_TIMEOUT_SECONDS,
+            capture_output=True, text=True,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("IVI live fetch: timed out")
+        return None
+    if result.returncode != 0:
+        logger.warning(f"IVI live fetch: exited {result.returncode}: {result.stderr[-500:]}")
+        return None
+    try:
+        return float(json.loads(result.stdout)["vftse"])
+    except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        logger.warning(f"IVI live fetch: could not parse output ({exc}): {result.stdout[-500:]}")
+        return None
+
+
+def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) -> float | None:
+    """FTSE IVI reading for both the dashboard display and the tier-3 gate.
+
+    When ftse_ivi_gate_enabled is True, pulls a live reading via the vendored
+    replica (_fetch_live_ivi_subprocess) throttled to once per hour -- the
+    full option-chain fetch is far too heavy to run on every 60s poll, so
+    daemon_state["ivi_live_last_fetch_hour"]/["ivi_live_value"] cache it
+    across polls within the same hour. A failed live fetch does not update
+    the fetch-hour marker, so the next poll (60s later) retries rather than
+    waiting out the full hour.
+
+    Falls back to the daily history.csv reading (read_latest_ivi) whenever
+    the gate is off, or the live fetch fails/hasn't succeeded this hour.
+    """
+    if not config.get("ftse_ivi_gate_enabled"):
+        return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
+
+    hour_key = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+    if daemon_state.get("ivi_live_last_fetch_hour") == hour_key:
+        cached = daemon_state.get("ivi_live_value")
+        if cached is not None:
+            return cached
+
+    live = _fetch_live_ivi_subprocess(config, logger)
+    if live is not None:
+        daemon_state["ivi_live_value"] = live
+        daemon_state["ivi_live_last_fetch_hour"] = hour_key
+        save_daemon_state(daemon_state)
+        return live
+
+    return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
+
+
 def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logger, config: dict | None = None) -> None:
     """Keep the dashboard's VIX / VXN / VVIX / IVI current, independent of the decision cycle.
 
@@ -2890,8 +2966,9 @@ def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logge
     official closes. Reads only: no signal evaluation, no orders. VIX/VXN go through the allocator's
     own IndexFeeds (TTL-cached, so this just keeps them warm for the next decision). VVIX's hourly
     reading is display only; its band still comes from settled daily closes via `update_vvix_band`.
-    IVI comes from `read_latest_ivi` against `config["ivi_replica_csv_path"]` — None (and the
-    dashboard shows "-") whenever that key is absent, same as an unset config leaves it today.
+    IVI comes from `get_current_ivi` — a live, hourly-throttled option-chain reading when
+    `ftse_ivi_gate_enabled` is True (see that function), else the daily history.csv reading.
+    None (and the dashboard shows "-") whenever neither source has a value.
     """
     global _VVIX_DISPLAY_FEED
     from ..allocation.index_feed import IndexFeed
@@ -2901,7 +2978,7 @@ def refresh_indicators(allocation_mgr, daemon_state: dict, logger: logging.Logge
     vix = allocation_mgr._get_vix_current(fetch_vix_hourly_raw)
     vxn = allocation_mgr._get_vxn_current(fetch_vxn_hourly_raw)
     vvix = _VVIX_DISPLAY_FEED.current(fetch_vvix_hourly_raw)
-    ivi = read_latest_ivi((config or {}).get("ivi_replica_csv_path"), logger)
+    ivi = get_current_ivi(config or {}, daemon_state, logger)
     update_vvix_band(
         daemon_state, allocation_mgr.vvix_edge_low, allocation_mgr.vvix_edge_high,
         n_confirm=allocation_mgr.vvix_confirm_days, logger=logger,

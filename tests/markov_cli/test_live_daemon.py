@@ -4038,3 +4038,125 @@ class TestReadLatestIvi:
         logger = mock.Mock()
         assert live_daemon.read_latest_ivi(str(csv_path), logger) is None
         logger.warning.assert_called_once()
+
+
+class TestFetchLiveIviSubprocess:
+    """_fetch_live_ivi_subprocess: isolates the vendored FTSE IVI replica's
+    option-chain fetch in its own subprocess, same reasoning as
+    _run_ibkr_data_reconcile_subprocess's isolation."""
+
+    def test_success_parses_vftse_from_stdout(self, monkeypatch):
+        monkeypatch.setattr("socket.create_connection", mock.MagicMock())
+        monkeypatch.setattr(
+            "subprocess.run",
+            lambda *a, **k: mock.Mock(returncode=0, stdout='{"vftse": 14.2}', stderr=""),
+        )
+        result = live_daemon._fetch_live_ivi_subprocess({"broker": {}}, mock.Mock())
+        assert result == 14.2
+
+    def test_builds_expected_command(self, monkeypatch):
+        captured = {}
+
+        def fake_run(cmd, cwd, timeout, capture_output, text):
+            captured["cmd"] = cmd
+            return mock.Mock(returncode=0, stdout='{"vftse": 10.0}', stderr="")
+
+        monkeypatch.setattr("subprocess.run", fake_run)
+        monkeypatch.setattr("socket.create_connection", mock.MagicMock())
+        live_daemon._fetch_live_ivi_subprocess({"broker": {"host": "127.0.0.1", "port": 4002}}, mock.Mock())
+        assert "Strategy_Auto_Trader.markov_cli.ivi_fetch" in captured["cmd"]
+
+    def test_pre_ping_failure_returns_none_without_spawning(self, monkeypatch):
+        monkeypatch.setattr("socket.create_connection", mock.Mock(side_effect=OSError("refused")))
+        subprocess_called = []
+        monkeypatch.setattr("subprocess.run", lambda *a, **k: subprocess_called.append(1))
+        logger = mock.Mock()
+
+        result = live_daemon._fetch_live_ivi_subprocess({"broker": {}}, logger)
+
+        assert result is None
+        assert not subprocess_called
+        logger.warning.assert_called_once()
+
+    def test_nonzero_exit_returns_none(self, monkeypatch):
+        monkeypatch.setattr("socket.create_connection", mock.MagicMock())
+        monkeypatch.setattr(
+            "subprocess.run",
+            lambda *a, **k: mock.Mock(returncode=1, stdout="", stderr="no market data"),
+        )
+        logger = mock.Mock()
+        assert live_daemon._fetch_live_ivi_subprocess({"broker": {}}, logger) is None
+        logger.warning.assert_called_once()
+
+    def test_timeout_returns_none(self, monkeypatch):
+        import subprocess as _subprocess
+        monkeypatch.setattr("socket.create_connection", mock.MagicMock())
+        monkeypatch.setattr(
+            "subprocess.run",
+            mock.Mock(side_effect=_subprocess.TimeoutExpired(cmd="x", timeout=240)),
+        )
+        logger = mock.Mock()
+        assert live_daemon._fetch_live_ivi_subprocess({"broker": {}}, logger) is None
+        logger.warning.assert_called_once()
+
+    def test_unparseable_stdout_returns_none(self, monkeypatch):
+        monkeypatch.setattr("socket.create_connection", mock.MagicMock())
+        monkeypatch.setattr(
+            "subprocess.run",
+            lambda *a, **k: mock.Mock(returncode=0, stdout="not json", stderr=""),
+        )
+        logger = mock.Mock()
+        assert live_daemon._fetch_live_ivi_subprocess({"broker": {}}, logger) is None
+        logger.warning.assert_called_once()
+
+
+class TestGetCurrentIvi:
+    """get_current_ivi: live hourly-throttled reading when ftse_ivi_gate_enabled,
+    falling back to the daily history.csv reading (read_latest_ivi) otherwise."""
+
+    def test_gate_disabled_reads_csv_without_touching_subprocess(self, monkeypatch, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text("timestamp,vftse,error\n2026-12-10T18:00:00,12.5,\n")
+        fetch_mock = mock.Mock()
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", fetch_mock)
+
+        config = {"ftse_ivi_gate_enabled": False, "ivi_replica_csv_path": str(csv_path)}
+        result = live_daemon.get_current_ivi(config, {}, mock.Mock())
+
+        assert result == 12.5
+        fetch_mock.assert_not_called()
+
+    def test_gate_enabled_calls_live_fetch_and_caches(self, monkeypatch):
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", lambda cfg, log: 15.3)
+        saved = {}
+        monkeypatch.setattr(live_daemon, "save_daemon_state", lambda s: saved.update(s))
+        daemon_state = {}
+
+        result = live_daemon.get_current_ivi({"ftse_ivi_gate_enabled": True}, daemon_state, mock.Mock())
+
+        assert result == 15.3
+        assert daemon_state["ivi_live_value"] == 15.3
+        assert saved["ivi_live_value"] == 15.3
+
+    def test_same_hour_reuses_cached_value_without_refetching(self, monkeypatch):
+        fetch_mock = mock.Mock()
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", fetch_mock)
+        hour_key = live_daemon.datetime.now(live_daemon.timezone.utc).strftime("%Y-%m-%dT%H")
+        daemon_state = {"ivi_live_last_fetch_hour": hour_key, "ivi_live_value": 16.0}
+
+        result = live_daemon.get_current_ivi({"ftse_ivi_gate_enabled": True}, daemon_state, mock.Mock())
+
+        assert result == 16.0
+        fetch_mock.assert_not_called()
+
+    def test_live_fetch_failure_falls_back_to_csv(self, monkeypatch, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text("timestamp,vftse,error\n2026-12-10T18:00:00,11.1,\n")
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", lambda cfg, log: None)
+        daemon_state = {}
+
+        config = {"ftse_ivi_gate_enabled": True, "ivi_replica_csv_path": str(csv_path)}
+        result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
+
+        assert result == 11.1
+        assert "ivi_live_last_fetch_hour" not in daemon_state

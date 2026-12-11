@@ -21,8 +21,10 @@ Tier 3 (vix_tier1 < VIX ≤ vix_tier2): ISF.L (defensive). Two alternative gates
     - `ftse_ivi_gate_enabled=False`: the FTSE 100 Implied Volatility Index (IVI), same deadband
       shape (enter ≤ ivi_enter, hold until > ivi_exit), researched 2026-12-10/11 against a
       chart-digitized historical replica (`allocation/intraday_engine.py`); whether that transfers
-      to the user's own live IVI replica (`Build_IVI_VFTSE_Replica/history.csv`) is still
-      undecided, hence OFF.
+      to the user's own live IVI replica is still undecided, hence OFF. The live reading itself
+      (`live_daemon.py`'s `get_current_ivi`) is a once-per-hour option-chain fetch via the
+      vendored calculator (`Strategy_Auto_Trader/ivi/`), falling back to the daily
+      `Build_IVI_VFTSE_Replica/history.csv` row when that fetch fails or the gate is off.
     This class only applies the deadband to a caller-supplied `ftse_vol`/`ivi` reading — it does
     not fetch ISF.L history or IVI itself. Still gated by `lower_tiers_enabled` either way.
 Tier 4 (otherwise): CSH2.L (money-market)

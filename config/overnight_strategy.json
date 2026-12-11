@@ -68,7 +68,7 @@
   "tier_allocation": {
     "vxn_threshold": 23,
     "vxn_exit_threshold": 24,
-    "lower_tiers_enabled": false,
+    "lower_tiers_enabled": true,
     "vix_tier1": 15,
     "vix_tier2": 17.5,
     "commission_pct": 0.05,
