@@ -68,6 +68,10 @@ def call_with_timeout_retry(
                     f"{tag}call_with_timeout_retry: attempt {attempt + 1}/{retries + 1} "
                     f"returned empty result, giving up"
                 )
+            elif attempt > 0:
+                logger.info(
+                    f"{tag}call_with_timeout_retry: succeeded on attempt {attempt + 1}/{retries + 1}"
+                )
             return result
         except Exception as e:
             pool.shutdown(wait=False)

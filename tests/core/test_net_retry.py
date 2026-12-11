@@ -34,6 +34,29 @@ def test_retries_then_succeeds():
     assert calls["n"] == 2
 
 
+def test_success_on_first_attempt_logs_nothing(caplog):
+    with caplog.at_level("INFO"):
+        result = call_with_timeout_retry(lambda: 42, label="^VIX")
+    assert result == 42
+    assert not any("succeeded on attempt" in r.message for r in caplog.records)
+
+
+def test_retries_then_succeeds_logs_which_attempt(caplog):
+    calls = {"n": 0}
+
+    def _flaky():
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise ConnectionError("transient")
+        return "ok"
+
+    with caplog.at_level("INFO"):
+        result = call_with_timeout_retry(_flaky, retries=2, backoff=0.01, label="^VIX")
+    assert result == "ok"
+    assert any(r.message == "^VIX: call_with_timeout_retry: succeeded on attempt 2/3"
+               for r in caplog.records)
+
+
 def test_timeout_returns_none_without_blocking_on_slow_call():
     """A call that hangs well past the timeout must not make the wrapper
     itself block that long — the abandoned thread is not waited on."""

@@ -1075,6 +1075,20 @@ class TestReconciliation:
         assert outcome == "error"
         broker.get_open_positions.assert_not_called()
 
+    def test_reconciliation_connect_auth_failure_returns_auth_error(self, monkeypatch):
+        from Strategy_Auto_Trader.broker.t212_adapter import T212AuthenticationError
+        broker = mock.Mock()
+        broker.is_connected.return_value = False
+        broker.connect.side_effect = T212AuthenticationError("T212 GET /x failed: 401 revoked")
+        daemon_state = {}
+
+        outcome = live_daemon.run_reconciliation(
+            self._portfolio({}), broker, daemon_state, mock.Mock(),
+            save_state=lambda s: None,
+        )
+        assert outcome == "auth_error"
+        broker.get_open_positions.assert_not_called()
+
     def test_clean_pass_clears_halt(self, monkeypatch):
         daemon_state = {"halt_new_entries": True}
 
@@ -1131,6 +1145,19 @@ class TestReconciliation:
             save_state=lambda s: None,
         )
         assert outcome == "error"
+        assert daemon_state["halt_new_entries"] is True
+
+    def test_broker_fetch_auth_error_returns_auth_error(self, monkeypatch):
+        from Strategy_Auto_Trader.broker.t212_adapter import T212AuthenticationError
+        broker = mock.Mock()
+        broker.get_open_positions.side_effect = T212AuthenticationError("T212 GET /x failed: 401 revoked")
+        daemon_state = {"halt_new_entries": True}
+
+        outcome = live_daemon.run_reconciliation(
+            self._portfolio({}), broker, daemon_state, mock.Mock(),
+            save_state=lambda s: None,
+        )
+        assert outcome == "auth_error"
         assert daemon_state["halt_new_entries"] is True
 
     def test_immaterial_mismatch_does_not_halt(self, monkeypatch):
@@ -1280,6 +1307,60 @@ class TestReconciliation:
                 run_recon=run_mock, save_state=lambda s: None, send_alert=fake_escalation_alert)
         # A third bad day doesn't resend the alert.
         assert len(sent) == 1
+
+    def test_nightly_auth_error_alerts_on_first_occurrence(self, monkeypatch):
+        """Unlike connectivity errors, a dead credential alerts immediately — it
+        won't self-heal on retry, so waiting for a 2-day streak just delays the fix."""
+        sent = []
+        def fake_escalation_alert(d):
+            sent.append(d)
+        daemon_state = {}
+
+        config = {"overnight_timezone": "Europe/London",
+                  "reconciliation_run_time": "21:30"}
+        run_mock = mock.Mock(return_value="auth_error")
+
+        with mock.patch("Strategy_Auto_Trader.markov_cli.live_daemon.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(
+                2026, 7, 6, 21, 30, tzinfo=ZoneInfo("Europe/London"))
+            live_daemon.check_nightly_reconciliation(
+                config, daemon_state, mock.Mock(), mock.Mock(), mock.Mock(),
+                run_recon=run_mock, save_state=lambda s: None, send_alert=fake_escalation_alert)
+        assert len(sent) == 1
+        assert daemon_state["reconciliation_auth_alert_sent"] is True
+        assert "last_reconcile_date" not in daemon_state
+        # Connectivity-streak counter is untouched by the auth path.
+        assert daemon_state.get("reconciliation_consecutive_error_days", 0) == 0
+
+        with mock.patch("Strategy_Auto_Trader.markov_cli.live_daemon.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(
+                2026, 7, 7, 21, 30, tzinfo=ZoneInfo("Europe/London"))
+            live_daemon.check_nightly_reconciliation(
+                config, daemon_state, mock.Mock(), mock.Mock(), mock.Mock(),
+                run_recon=run_mock, save_state=lambda s: None, send_alert=fake_escalation_alert)
+        # A second bad day doesn't resend the alert.
+        assert len(sent) == 1
+
+    def test_nightly_auth_error_alert_resets_on_clean_pass(self, monkeypatch):
+        daemon_state = {"reconciliation_auth_alert_sent": True}
+
+        config = {"overnight_timezone": "Europe/London",
+                  "reconciliation_run_time": "21:30"}
+        run_mock_clean = mock.Mock(return_value="clean")
+
+        def _portfolio_mock():
+            p = mock.Mock()
+            p.accrue_daily_interest.return_value = 0.0
+            p.save = mock.Mock()
+            return p
+
+        with mock.patch("Strategy_Auto_Trader.markov_cli.live_daemon.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(
+                2026, 7, 6, 21, 30, tzinfo=ZoneInfo("Europe/London"))
+            live_daemon.check_nightly_reconciliation(
+                config, daemon_state, _portfolio_mock(), mock.Mock(), mock.Mock(),
+                run_recon=run_mock_clean, save_state=lambda s: None, send_alert=lambda d: None)
+        assert daemon_state["reconciliation_auth_alert_sent"] is False
 
     def test_nightly_clean_pass_resets_error_streak(self, monkeypatch):
         daemon_state = {}

@@ -122,6 +122,14 @@ class T212AccountMismatchError(RuntimeError):
     """Refusing to trade — live host requested without allow_live_account."""
 
 
+class T212AuthenticationError(RuntimeError):
+    """T212 401/403 — bad or revoked API key, not a transient connectivity failure.
+
+    Callers must not apply connectivity-style retry/backoff to this: a dead
+    credential will not self-heal on retry.
+    """
+
+
 class T212Adapter:
     """Satisfies BrokerAdapterProtocol via T212's REST API.
 
@@ -211,6 +219,8 @@ class T212Adapter:
             if e.code == 429:
                 retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
                 raise RateLimitedError(message, retry_after=retry_after) from e
+            if e.code in (401, 403):
+                raise T212AuthenticationError(message) from e
             raise RuntimeError(message) from e
         except urllib.error.URLError as e:
             raise ConnectionError(f"T212 {method} {path} unreachable: {e.reason}") from e

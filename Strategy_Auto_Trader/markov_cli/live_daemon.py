@@ -2277,9 +2277,11 @@ def run_reconciliation(
     discrepancy_values_gbp). Only material discrepancies drive the halt/alert
     and land in daemon_state['reconciliation_discrepancies'].
 
-    Returns "clean", "mismatch", or "error" (broker positions unavailable).
+    Returns "clean", "mismatch", "auth_error" (bad/revoked credential — won't
+    self-heal on retry), or "error" (broker positions unavailable, transient).
     """
     from ..broker.reconcile import discrepancy_values_gbp, reconcile_positions
+    from ..broker.t212_adapter import T212AuthenticationError
     if save_state is None:
         save_state = save_daemon_state
 
@@ -2287,6 +2289,9 @@ def run_reconciliation(
         logger.info("Reconciliation: broker not connected — connecting...")
         try:
             broker.connect()
+        except T212AuthenticationError as e:
+            logger.error(f"Reconciliation: broker connect failed (authentication): {e}")
+            return "auth_error"
         except Exception as e:
             logger.warning(f"Reconciliation: broker connect failed: {e}")
             return "error"
@@ -2294,6 +2299,9 @@ def run_reconciliation(
     logger.debug("Reconciliation: fetching broker positions...")
     try:
         broker_positions = broker.get_open_positions()
+    except T212AuthenticationError as e:
+        logger.error(f"Reconciliation: could not fetch broker positions (authentication): {e}")
+        return "auth_error"
     except Exception as e:
         logger.error(f"Reconciliation: could not fetch broker positions: {e}")
         return "error"
@@ -2628,6 +2636,7 @@ def check_nightly_reconciliation(
             daemon_state["last_reconcile_date"] = today
             daemon_state["reconciliation_consecutive_error_days"] = 0
             daemon_state["reconciliation_alert_sent"] = False
+            daemon_state["reconciliation_auth_alert_sent"] = False
             save_state(daemon_state)
 
             # Send nightly roundup email
@@ -2648,6 +2657,27 @@ def check_nightly_reconciliation(
                     logger.error(f"Nightly position P&L email failed: {e}", exc_info=True)
             else:
                 logger.debug(f"Nightly position P&L email already sent today ({today}), skipping")
+        elif outcome == "auth_error":
+            # Dead/revoked credential won't self-heal on retry — alert on first
+            # occurrence rather than waiting for the 2-day connectivity grace
+            # period below, which assumes the opposite (transient) failure mode.
+            if not daemon_state.get("reconciliation_auth_alert_sent"):
+                logger.critical(
+                    "Reconciliation failed authentication against the broker — "
+                    "API key may be expired, revoked, or mismatched for this environment."
+                )
+                try:
+                    if send_alert is None:
+                        from ..output.emailer import send_reconciliation_alert
+                        send_alert = send_reconciliation_alert
+                    send_alert(
+                        ["Reconciliation failed authentication against the broker "
+                         "(401/403) — check API key validity and environment (demo vs live)."]
+                    )
+                except Exception as e:
+                    logger.error(f"Reconciliation: escalation alert email failed: {e}")
+                daemon_state["reconciliation_auth_alert_sent"] = True
+                save_state(daemon_state)
         elif outcome == "error":
             # Count at most one error per calendar day — the run window can
             # retry every ~60s for 30+ minutes, and that retry storm must not

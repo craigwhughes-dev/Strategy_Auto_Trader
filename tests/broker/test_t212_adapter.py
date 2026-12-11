@@ -600,6 +600,23 @@ class TestRateLimitRetry:
         assert len(calls) == 1
         assert sleeps == []
 
+    @pytest.mark.parametrize("code", [401, 403])
+    def test_401_403_raise_authentication_error(self, monkeypatch, code):
+        from Strategy_Auto_Trader.broker.t212_adapter import T212AuthenticationError
+        adapter = make_adapter()
+        calls = self._urlopen_script(monkeypatch, [self._http_error(code)])
+        with pytest.raises(T212AuthenticationError, match=f"failed: {code}"):
+            adapter._request("GET", "/api/v0/equity/account/info")
+        assert len(calls) == 1
+
+    def test_other_http_errors_are_not_authentication_errors(self, monkeypatch):
+        from Strategy_Auto_Trader.broker.t212_adapter import T212AuthenticationError
+        adapter = make_adapter()
+        self._urlopen_script(monkeypatch, [self._http_error(500, body="boom")])
+        with pytest.raises(RuntimeError) as exc_info:
+            adapter._request("GET", "/api/v0/equity/account/info")
+        assert not isinstance(exc_info.value, T212AuthenticationError)
+
     def test_market_order_survives_429_on_post(self, monkeypatch):
         sleeps = []
         adapter = make_adapter(sleep=sleeps.append)
