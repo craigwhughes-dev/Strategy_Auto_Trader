@@ -475,7 +475,7 @@ def fetch_and_compute_ftse(ib):
 
     logger.info("Resolving near/next expiries bracketing the 30-day target")
     near_tc, near_strikes, near_exp, days_near, next_tc, next_strikes, next_exp, days_next = (
-        pick_expiries(ib, underlying, trading_classes=["ESX"])
+        pick_expiries(ib, underlying, trading_classes=["ESX", "FLX"])
     )
     logger.info(
         "Near-term: %s expiry=%s (%d days). Next-term: %s expiry=%s (%d days)",

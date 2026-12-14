@@ -2942,6 +2942,9 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
     if not config.get("ftse_ivi_gate_enabled"):
         return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
+    if datetime.now(timezone.utc).weekday() >= 5:  # Sat=5, Sun=6: FTSE 100 doesn't trade
+        return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
+
     hour_key = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
     if daemon_state.get("ivi_live_last_fetch_hour") == hour_key:
         cached = daemon_state.get("ivi_live_value")

@@ -4149,6 +4149,28 @@ class TestGetCurrentIvi:
         assert result == 16.0
         fetch_mock.assert_not_called()
 
+    def test_weekend_skips_live_fetch_and_reads_csv(self, monkeypatch, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text("timestamp,vftse,error\n2026-12-12T18:00:00,13.2,\n")
+        fetch_mock = mock.Mock()
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", fetch_mock)
+        saturday = live_daemon.datetime(2026, 12, 12, 10, 0, tzinfo=live_daemon.timezone.utc)
+
+        class FakeDatetime(live_daemon.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return saturday
+
+        monkeypatch.setattr(live_daemon, "datetime", FakeDatetime)
+        daemon_state = {}
+
+        config = {"ftse_ivi_gate_enabled": True, "ivi_replica_csv_path": str(csv_path)}
+        result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
+
+        assert result == 13.2
+        fetch_mock.assert_not_called()
+        assert "ivi_live_last_fetch_hour" not in daemon_state
+
     def test_live_fetch_failure_falls_back_to_csv(self, monkeypatch, tmp_path):
         csv_path = tmp_path / "history.csv"
         csv_path.write_text("timestamp,vftse,error\n2026-12-10T18:00:00,11.1,\n")
