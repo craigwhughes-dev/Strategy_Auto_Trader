@@ -2885,6 +2885,29 @@ def read_latest_ivi(csv_path: str | None, logger: logging.Logger) -> float | Non
 _IVI_LIVE_FETCH_TIMEOUT_SECONDS = 240
 
 
+def _append_ivi_live_history(value: float, logger: logging.Logger) -> None:
+    """Append one successful live IVI reading to STATE_DIR/ivi_live_history.csv.
+
+    Same append-only, no-header-dance format as Build_IVI_VFTSE_Replica/history.csv.
+    A separate file, not a merge into that one or into daemon_state.json: the daemon's
+    own state is profile-scoped and overwritten hourly (get_current_ivi's cache), so
+    without this there was no durable record of what the live fetch saw on a given day
+    (see the 2026-12-15 Gateway-down gap this was added to let future gaps backfill from).
+    """
+    import csv
+    path = STATE_DIR / "ivi_live_history.csv"
+    is_new = not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(["timestamp", "vftse"])
+            writer.writerow([datetime.now(timezone.utc).isoformat(timespec="seconds"), value])
+    except OSError as e:
+        logger.warning(f"IVI live history: could not append to {path}: {e}")
+
+
 def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | None:
     """One live FTSE IVI reading via the vendored replica (Strategy_Auto_Trader/ivi/),
     run in its own subprocess -- mirrors _run_ibkr_data_reconcile_subprocess's isolation:
@@ -2953,9 +2976,11 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
 
     live = _fetch_live_ivi_subprocess(config, logger)
     if live is not None:
+        logger.info(f"IVI live fetch: {live}")
         daemon_state["ivi_live_value"] = live
         daemon_state["ivi_live_last_fetch_hour"] = hour_key
         save_daemon_state(daemon_state)
+        _append_ivi_live_history(live, logger)
         return live
 
     return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)

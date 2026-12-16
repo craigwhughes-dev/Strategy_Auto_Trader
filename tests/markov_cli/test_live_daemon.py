@@ -4110,6 +4110,38 @@ class TestFetchLiveIviSubprocess:
         logger.warning.assert_called_once()
 
 
+class TestAppendIviLiveHistory:
+    """_append_ivi_live_history: durable record of each successful live IVI
+    fetch, separate from the hourly-overwritten daemon_state cache."""
+
+    def test_creates_file_with_header_and_row(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(live_daemon, "STATE_DIR", tmp_path)
+        live_daemon._append_ivi_live_history(14.2, mock.Mock())
+
+        rows = (tmp_path / "ivi_live_history.csv").read_text().splitlines()
+        assert rows[0] == "timestamp,vftse"
+        assert rows[1].endswith(",14.2")
+
+    def test_appends_without_rewriting_header(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(live_daemon, "STATE_DIR", tmp_path)
+        live_daemon._append_ivi_live_history(14.2, mock.Mock())
+        live_daemon._append_ivi_live_history(15.0, mock.Mock())
+
+        rows = (tmp_path / "ivi_live_history.csv").read_text().splitlines()
+        assert rows == [rows[0]] + [r for r in rows[1:] if r]
+        assert len([r for r in rows if r == "timestamp,vftse"]) == 1
+        assert rows[-1].endswith(",15.0")
+
+    def test_write_failure_logs_warning_without_raising(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(live_daemon, "STATE_DIR", tmp_path / "does" / "not" / "exist")
+        monkeypatch.setattr("builtins.open", mock.Mock(side_effect=OSError("disk full")))
+        logger = mock.Mock()
+
+        live_daemon._append_ivi_live_history(14.2, logger)
+
+        logger.warning.assert_called_once()
+
+
 class TestGetCurrentIvi:
     """get_current_ivi: live hourly-throttled reading when ftse_ivi_gate_enabled,
     falling back to the daily history.csv reading (read_latest_ivi) otherwise."""
@@ -4126,7 +4158,8 @@ class TestGetCurrentIvi:
         assert result == 12.5
         fetch_mock.assert_not_called()
 
-    def test_gate_enabled_calls_live_fetch_and_caches(self, monkeypatch):
+    def test_gate_enabled_calls_live_fetch_and_caches(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(live_daemon, "STATE_DIR", tmp_path)
         monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", lambda cfg, log: 15.3)
         saved = {}
         monkeypatch.setattr(live_daemon, "save_daemon_state", lambda s: saved.update(s))
@@ -4137,6 +4170,7 @@ class TestGetCurrentIvi:
         assert result == 15.3
         assert daemon_state["ivi_live_value"] == 15.3
         assert saved["ivi_live_value"] == 15.3
+        assert (tmp_path / "ivi_live_history.csv").read_text().splitlines()[1].endswith(",15.3")
 
     def test_same_hour_reuses_cached_value_without_refetching(self, monkeypatch):
         fetch_mock = mock.Mock()
