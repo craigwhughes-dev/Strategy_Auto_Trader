@@ -4152,7 +4152,7 @@ class TestGetCurrentIvi:
         fetch_mock = mock.Mock()
         monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", fetch_mock)
 
-        config = {"ftse_ivi_gate_enabled": False, "ivi_replica_csv_path": str(csv_path)}
+        config = {"tier_allocation": {"ftse_ivi_gate_enabled": False}, "ivi_replica_csv_path": str(csv_path)}
         result = live_daemon.get_current_ivi(config, {}, mock.Mock())
 
         assert result == 12.5
@@ -4165,7 +4165,7 @@ class TestGetCurrentIvi:
         monkeypatch.setattr(live_daemon, "save_daemon_state", lambda s: saved.update(s))
         daemon_state = {}
 
-        result = live_daemon.get_current_ivi({"ftse_ivi_gate_enabled": True}, daemon_state, mock.Mock())
+        result = live_daemon.get_current_ivi({"tier_allocation": {"ftse_ivi_gate_enabled": True}}, daemon_state, mock.Mock())
 
         assert result == 15.3
         assert daemon_state["ivi_live_value"] == 15.3
@@ -4178,7 +4178,7 @@ class TestGetCurrentIvi:
         hour_key = live_daemon.datetime.now(live_daemon.timezone.utc).strftime("%Y-%m-%dT%H")
         daemon_state = {"ivi_live_last_fetch_hour": hour_key, "ivi_live_value": 16.0}
 
-        result = live_daemon.get_current_ivi({"ftse_ivi_gate_enabled": True}, daemon_state, mock.Mock())
+        result = live_daemon.get_current_ivi({"tier_allocation": {"ftse_ivi_gate_enabled": True}}, daemon_state, mock.Mock())
 
         assert result == 16.0
         fetch_mock.assert_not_called()
@@ -4198,7 +4198,7 @@ class TestGetCurrentIvi:
         monkeypatch.setattr(live_daemon, "datetime", FakeDatetime)
         daemon_state = {}
 
-        config = {"ftse_ivi_gate_enabled": True, "ivi_replica_csv_path": str(csv_path)}
+        config = {"tier_allocation": {"ftse_ivi_gate_enabled": True}, "ivi_replica_csv_path": str(csv_path)}
         result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
 
         assert result == 13.2
@@ -4211,7 +4211,7 @@ class TestGetCurrentIvi:
         monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", lambda cfg, log: None)
         daemon_state = {}
 
-        config = {"ftse_ivi_gate_enabled": True, "ivi_replica_csv_path": str(csv_path)}
+        config = {"tier_allocation": {"ftse_ivi_gate_enabled": True}, "ivi_replica_csv_path": str(csv_path)}
         result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
 
         assert result == 11.1

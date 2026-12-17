@@ -2961,8 +2961,11 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
 
     Falls back to the daily history.csv reading (read_latest_ivi) whenever
     the gate is off, or the live fetch fails/hasn't succeeded this hour.
+
+    `ftse_ivi_gate_enabled` lives under config["tier_allocation"], same place
+    `MultiTierAllocationManager.from_config` reads it from -- not top-level.
     """
-    if not config.get("ftse_ivi_gate_enabled"):
+    if not config.get("tier_allocation", {}).get("ftse_ivi_gate_enabled"):
         return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
     if datetime.now(timezone.utc).weekday() >= 5:  # Sat=5, Sun=6: FTSE 100 doesn't trade

@@ -68,7 +68,8 @@ class IndexFeed:
 
     def current(self, fetcher: Callable[[], pd.DataFrame | None]) -> float | None:
         now = self._clock()
-        if self._last_attempt is None or (now - self._last_attempt).total_seconds() >= self._refresh_seconds:
+        due = self._last_attempt is None or (now - self._last_attempt).total_seconds() >= self._refresh_seconds
+        if due:
             self._refresh(fetcher, now)
         if self._df is None:
             return None
@@ -83,7 +84,12 @@ class IndexFeed:
         if found is None:
             return None
         close, ended = found
-        _log.debug(f"{self.name} = {close:.2f} (bar ended {ended:%Y-%m-%d %H:%M} UTC)")
+        # Only the refresh-ticks (every `refresh_seconds`) log at INFO, so the daemon log
+        # shows VIX/VXN moving without a line on every 60s poll in between.
+        if due and self._last_success == now:
+            _log.info(f"{self.name} = {close:.2f} (bar ended {ended:%Y-%m-%d %H:%M} UTC)")
+        else:
+            _log.debug(f"{self.name} = {close:.2f} (bar ended {ended:%Y-%m-%d %H:%M} UTC)")
         return close
 
     def is_lost(self) -> bool:
