@@ -2908,14 +2908,12 @@ def _append_ivi_live_history(value: float, logger: logging.Logger) -> None:
         logger.warning(f"IVI live history: could not append to {path}: {e}")
 
 
-def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | None:
-    """One live FTSE IVI reading via the vendored replica (Strategy_Auto_Trader/ivi/),
-    run in its own subprocess -- mirrors _run_ibkr_data_reconcile_subprocess's isolation:
-    keeps this ib_async connection off the daemon process's own event loop/connection,
-    and off the main loop's thread for the minutes a full option-chain fetch can take.
+_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS = (10, 30)  # one retry after each; last entry is final attempt's wait
 
-    Returns None (logging a warning) on any failure -- callers fall back to the daily
-    history.csv reading via read_latest_ivi rather than blocking the gate on this.
+
+def _fetch_live_ivi_once(config: dict) -> tuple[float | None, str | None]:
+    """Single attempt at a live FTSE IVI reading. Returns (value, failure_reason) --
+    exactly one of the two is None. Never logs; the retry wrapper logs on final failure.
     """
     import socket
 
@@ -2926,8 +2924,7 @@ def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | 
         with socket.create_connection((host, port), timeout=5):
             pass
     except OSError as exc:
-        logger.warning(f"IVI live fetch: TWS/Gateway not reachable at {host}:{port} — {exc}")
-        return None
+        return None, f"TWS/Gateway not reachable at {host}:{port} — {exc}"
 
     cmd = [sys.executable, "-m", "Strategy_Auto_Trader.markov_cli.ivi_fetch"]
     try:
@@ -2936,16 +2933,39 @@ def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | 
             capture_output=True, text=True,
         )
     except subprocess.TimeoutExpired:
-        logger.warning("IVI live fetch: timed out")
-        return None
+        return None, "timed out"
     if result.returncode != 0:
-        logger.warning(f"IVI live fetch: exited {result.returncode}: {result.stderr[-500:]}")
-        return None
+        return None, f"exited {result.returncode}: {result.stderr[-500:]}"
     try:
-        return float(json.loads(result.stdout)["vftse"])
+        return float(json.loads(result.stdout)["vftse"]), None
     except (ValueError, KeyError, json.JSONDecodeError) as exc:
-        logger.warning(f"IVI live fetch: could not parse output ({exc}): {result.stdout[-500:]}")
-        return None
+        return None, f"could not parse output ({exc}): {result.stdout[-500:]}"
+
+
+def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | None:
+    """One live FTSE IVI reading via the vendored replica (Strategy_Auto_Trader/ivi/),
+    run in its own subprocess -- mirrors _run_ibkr_data_reconcile_subprocess's isolation:
+    keeps this ib_async connection off the daemon process's own event loop/connection,
+    and off the main loop's thread for the minutes a full option-chain fetch can take.
+
+    Retries with a short standoff (_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS) before giving up --
+    this only runs once per hour (see get_current_ivi), so a couple of short waits don't
+    turn into every-poll hammering. Logs a warning only once, on final failure, naming the
+    last attempt's reason -- intermediate attempt failures are debug-only, since a transient
+    blip that a retry clears isn't worth a daemon-log warning.
+    """
+    reason = None
+    attempts = len(_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS) + 1
+    for attempt in range(1, attempts + 1):
+        value, reason = _fetch_live_ivi_once(config)
+        if value is not None:
+            return value
+        logger.debug(f"IVI live fetch: attempt {attempt}/{attempts} failed: {reason}")
+        if attempt <= len(_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS):
+            time.sleep(_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS[attempt - 1])
+
+    logger.warning(f"IVI live fetch: failed after {attempts} attempts: {reason}")
+    return None
 
 
 def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) -> float | None:
@@ -2955,9 +2975,10 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
     replica (_fetch_live_ivi_subprocess) throttled to once per hour -- the
     full option-chain fetch is far too heavy to run on every 60s poll, so
     daemon_state["ivi_live_last_fetch_hour"]/["ivi_live_value"] cache it
-    across polls within the same hour. A failed live fetch does not update
-    the fetch-hour marker, so the next poll (60s later) retries rather than
-    waiting out the full hour.
+    across polls within the same hour. The fetch-hour marker is set on attempt,
+    not just on success, so a failed live fetch (e.g. IB Gateway connect timeout)
+    does not retry every 60s poll -- it falls back to history.csv for the rest
+    of that hour and tries again next hour.
 
     Falls back to the daily history.csv reading (read_latest_ivi) whenever
     the gate is off, or the live fetch fails/hasn't succeeded this hour.
@@ -2984,16 +3005,19 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
         cached = daemon_state.get("ivi_live_value")
         if cached is not None:
             return cached
+        return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
     live = _fetch_live_ivi_subprocess(config, logger)
+    daemon_state["ivi_live_last_fetch_hour"] = hour_key
     if live is not None:
         logger.info(f"IVI live fetch: {live}")
         daemon_state["ivi_live_value"] = live
-        daemon_state["ivi_live_last_fetch_hour"] = hour_key
         save_daemon_state(daemon_state)
         _append_ivi_live_history(live, logger)
         return live
 
+    daemon_state["ivi_live_value"] = None
+    save_daemon_state(daemon_state)
     return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
 
