@@ -4216,3 +4216,51 @@ class TestGetCurrentIvi:
 
         assert result == 11.1
         assert "ivi_live_last_fetch_hour" not in daemon_state
+
+    def test_outside_ftse_hours_skips_live_fetch_and_reads_csv(self, monkeypatch, tmp_path):
+        csv_path = tmp_path / "history.csv"
+        csv_path.write_text("timestamp,vftse,error\n2026-12-10T18:00:00,14.4,\n")
+        fetch_mock = mock.Mock()
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", fetch_mock)
+        after_close = live_daemon.datetime(2026, 12, 10, 20, 0, tzinfo=live_daemon.timezone.utc)
+
+        class FakeDatetime(live_daemon.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return after_close if tz is None else after_close.astimezone(tz)
+
+        monkeypatch.setattr(live_daemon, "datetime", FakeDatetime)
+        daemon_state = {}
+
+        config = {
+            "tier_allocation": {"ftse_ivi_gate_enabled": True},
+            "ivi_replica_csv_path": str(csv_path),
+            "markets": {"ftse": {"timezone": "Europe/London", "trading_start": "08:00", "trading_end": "16:30"}},
+        }
+        result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
+
+        assert result == 14.4
+        fetch_mock.assert_not_called()
+        assert "ivi_live_last_fetch_hour" not in daemon_state
+
+    def test_within_ftse_hours_calls_live_fetch(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(live_daemon, "STATE_DIR", tmp_path)
+        monkeypatch.setattr(live_daemon, "_fetch_live_ivi_subprocess", lambda cfg, log: 15.3)
+        monkeypatch.setattr(live_daemon, "save_daemon_state", lambda s: None)
+        during_session = live_daemon.datetime(2026, 12, 10, 12, 0, tzinfo=live_daemon.timezone.utc)
+
+        class FakeDatetime(live_daemon.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return during_session if tz is None else during_session.astimezone(tz)
+
+        monkeypatch.setattr(live_daemon, "datetime", FakeDatetime)
+        daemon_state = {}
+
+        config = {
+            "tier_allocation": {"ftse_ivi_gate_enabled": True},
+            "markets": {"ftse": {"timezone": "Europe/London", "trading_start": "08:00", "trading_end": "16:30"}},
+        }
+        result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
+
+        assert result == 15.3

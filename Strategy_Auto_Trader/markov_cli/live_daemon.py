@@ -2964,11 +2964,19 @@ def get_current_ivi(config: dict, daemon_state: dict, logger: logging.Logger) ->
 
     `ftse_ivi_gate_enabled` lives under config["tier_allocation"], same place
     `MultiTierAllocationManager.from_config` reads it from -- not top-level.
+
+    Live fetch is only attempted during FTSE trading hours (per config["markets"]["ftse"],
+    via is_trading_hours) -- outside that window Gateway refuses the connection or the chain
+    has no live bids, so every poll would log a warning for nothing.
     """
     if not config.get("tier_allocation", {}).get("ftse_ivi_gate_enabled"):
         return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
-    if datetime.now(timezone.utc).weekday() >= 5:  # Sat=5, Sun=6: FTSE 100 doesn't trade
+    ftse_market_cfg = config.get("markets", {}).get("ftse")
+    if ftse_market_cfg is not None:
+        if not is_trading_hours(ftse_market_cfg, logger, market_name="ftse", quiet=True):
+            return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
+    elif datetime.now(timezone.utc).weekday() >= 5:  # Sat=5, Sun=6: FTSE 100 doesn't trade
         return read_latest_ivi(config.get("ivi_replica_csv_path"), logger)
 
     hour_key = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")

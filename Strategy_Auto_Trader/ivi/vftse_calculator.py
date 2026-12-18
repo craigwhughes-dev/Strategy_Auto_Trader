@@ -55,8 +55,13 @@ CLIENT_ID = 779  # must be unused by any other running IBKR client
 # reqTickers() -- retry_with_backoff can't catch these since the call itself
 # "succeeds". 10197 ("No market data during competing live session": another
 # IBKR session already holds the live-data line on that contract) is the one
-# we've actually hit in practice and is usually transient.
-MARKET_DATA_ERROR_CODES = {10197}
+# we've actually hit in practice and is usually transient. 10372 ("invalid
+# date format" on reqTickers) should never fire now that fetch_chain
+# normalizes lastTradeDateOrContractMonth back to a plain date after
+# qualifyContracts (which rewrites it to a timestamp+tz form on some
+# contract classes) -- kept here as a safety net so a future format drift
+# retries and raises loudly instead of silently dropping the strike.
+MARKET_DATA_ERROR_CODES = {10197, 10372}
 
 MINUTES_PER_DAY = 1440.0
 MINUTES_PER_YEAR = 365.0 * MINUTES_PER_DAY
@@ -262,7 +267,18 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     for i in range(0, len(contracts), chunk_size):
         chunk = contracts[i : i + chunk_size]
         batch = retry_with_backoff(lambda c=chunk: ib.qualifyContracts(*c), label="qualifyContracts")
-        qualified.extend(c for c in batch if c is not None and c.conId)
+        for c in batch:
+            if c is None or not c.conId:
+                continue
+            # qualifyContracts rewrites this field in place to IB's full
+            # canonical form (e.g. "20270115 10:15:00 GB" -- settlement
+            # time + timezone -- for early/weekly-settled ICEEU contracts).
+            # conId already resolves identity, so the date field is now
+            # redundant for that; reqTickers/reqMktData rejects anything
+            # but the plain yyyyMMdd form with error 10372, so strip back
+            # to it before this contract is reused there.
+            c.lastTradeDateOrContractMonth = c.lastTradeDateOrContractMonth[:8]
+            qualified.append(c)
     logger.info("Qualified %d/%d contracts for expiry %s", len(qualified), len(contracts), expiry)
 
     logger.info("Requesting ticker snapshots for %d contracts (expiry %s)", len(qualified), expiry)
@@ -413,6 +429,12 @@ def calculate_single_term_variance(rows, T, R):
         )
 
     both = [r for r in rows if r["call_price"] > 0 and r["put_price"] > 0]
+    if not both:
+        raise ValueError(
+            "no strike has both a non-zero call and put price -- "
+            "not enough quoted data to find the forward "
+            "(check the fetched chain actually has live bids, or that the market is open)"
+        )
     forward_row = min(both, key=lambda r: abs(r["call_price"] - r["put_price"]))
     F = forward_row["strike"] + math.exp(R * T) * (
         forward_row["call_price"] - forward_row["put_price"]

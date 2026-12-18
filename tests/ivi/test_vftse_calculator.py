@@ -407,6 +407,43 @@ class TestIbkrCallsRetryOnFailure:
         assert fake_ib.reqTickers.call_count == 2
 
 
+class TestFetchChainNormalizesQualifiedContractDate:
+    """qualifyContracts rewrites lastTradeDateOrContractMonth in place to IB's
+    full timestamp+tz form on some contract classes (early/weekly-settled
+    ICEEU options, e.g. '20270115 10:15:00 GB'). reqTickers/reqMktData
+    rejects anything but a plain yyyyMMdd date with error 10372 -- fetch_chain
+    must strip the field back before reusing the same contract object there.
+    """
+
+    def test_mutated_date_stripped_before_req_tickers_reuse(self):
+        class FakeContract:
+            def __init__(self):
+                self.conId = 1
+                self.strike = 10000.0
+                self.right = "C"
+                self.lastTradeDateOrContractMonth = "20270115 10:15:00 GB"
+
+        qualified_contract = FakeContract()
+        fake_ib = MagicMock()
+        fake_ib.qualifyContracts.return_value = [qualified_contract]
+
+        captured = {}
+
+        def req_tickers(*contracts):
+            captured["contracts"] = contracts
+            ticker = MagicMock(bid=10.0, ask=11.0, close=10.5)
+            ticker.contract.strike = 10000.0
+            ticker.contract.right = "C"
+            return [ticker]
+
+        fake_ib.reqTickers.side_effect = req_tickers
+
+        fetch_chain(fake_ib, [10000.0], "20270115", {"symbol": "Z"})
+
+        assert qualified_contract.lastTradeDateOrContractMonth == "20270115"
+        assert captured["contracts"][0].lastTradeDateOrContractMonth == "20270115"
+
+
 class TestReqTickersResilient:
     """10197 ("No market data during competing live session") and friends
     arrive async via ib.errorEvent, not as an exception reqTickers() raises

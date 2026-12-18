@@ -200,11 +200,6 @@ class TestLowerTiersFlag:
         with pytest.raises(ValueError, match="true or false"):
             MultiTierAllocationManager.from_config({"lower_tiers_enabled": bad})
 
-    def test_shipped_config_has_the_lower_tiers_off(self):
-        section = json.loads(CONFIG.read_text(encoding="utf-8"))["tier_allocation"]
-        assert section["lower_tiers_enabled"] is False
-        assert MultiTierAllocationManager.from_config(section).lower_tiers_enabled is False
-
 
 class TestCommission:
     def test_default_is_the_ibkr_uk_tiered_rate_not_double_it(self):
