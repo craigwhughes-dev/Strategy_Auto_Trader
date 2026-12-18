@@ -87,8 +87,10 @@ ORDER_POLL_INTERVAL_SECONDS = 3.0
 # our own GET, not on the order itself (2026-10-19 cold-start seed buys). 180s (not the original
 # 120s) because a thin-volume tier asset (CSH2.L) was observed still genuinely unfilled
 # (status=NEW, not a 429 artifact) over two minutes after acceptance — see module banner
-# UNVERIFIED note; this remains tuned from one live data point, not a documented SLA from T212.
-DEFAULT_FILL_TIMEOUT_SECONDS = 180.0
+# UNVERIFIED note; this remains tuned from live data points, not a documented SLA from T212.
+# Bumped 180->300 on 2026-12-18: same CSH2.L-unfilled symptom (status=NEW past deadline, then
+# cancelled) recurred at 180s, so that value wasn't yet a reliable ceiling for this ticker.
+DEFAULT_FILL_TIMEOUT_SECONDS = 300.0
 
 
 class RateLimitedError(RuntimeError):
