@@ -2959,6 +2959,8 @@ def _fetch_live_ivi_subprocess(config: dict, logger: logging.Logger) -> float | 
     for attempt in range(1, attempts + 1):
         value, reason = _fetch_live_ivi_once(config)
         if value is not None:
+            if attempt > 1:
+                logger.info(f"IVI live fetch: succeeded on attempt {attempt}/{attempts}")
             return value
         logger.debug(f"IVI live fetch: attempt {attempt}/{attempts} failed: {reason}")
         if attempt <= len(_IVI_LIVE_FETCH_RETRY_BACKOFF_SECONDS):
