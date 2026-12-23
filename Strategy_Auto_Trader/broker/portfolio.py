@@ -177,11 +177,20 @@ class PortfolioManager:
                     exit_type: str = "strategy_exit") -> None:
         """Remove position and log realised P&L after a SELL fill.
 
+        A fill flagged `partial` leaves the unsold units in the ledger, with their share of the entry cost.
+
         exit_type: 'strategy_exit' | 'stop_loss' | 'reconciled_stop_loss'
         """
         pos = self._state["positions"].pop(ticker, None)
         entry_price = pos["fill_price"] if pos else 0.0
         entry_cost = pos.get("entry_cost", 0.0) if pos else 0.0
+        remaining = round_quantity(pos["quantity"] - fill.quantity) if pos and fill.partial else 0.0
+        if remaining > 0:
+            unsold_entry_cost = entry_cost * remaining / pos["quantity"]
+            entry_cost -= unsold_entry_cost
+            self._state["positions"][ticker] = {
+                **pos, "quantity": remaining, "cost_value": entry_price * remaining, "entry_cost": unsold_entry_cost,
+            }
         exit_value = fill.fill_price * fill.quantity
         exit_cost = IbkrTieredCost(ticker).cost(exit_value, is_buy=False)
         gross_pl = (fill.fill_price - entry_price) * fill.quantity

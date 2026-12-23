@@ -1578,7 +1578,7 @@ def process_cycle(
                     # Ledger follows the broker for tier holdings before anything is placed against them
                     from ..allocation.allocation_manager import ASSET_TIERS
                     allocation_mgr.note_unseen_fills(
-                        {t: (portfolio.positions().get(t) or {}).get("quantity", 0.0) for t in ASSET_TIERS},
+                        {t: (portfolio.positions.get(t) or {}).get("quantity", 0.0) for t in ASSET_TIERS},
                         alloc_positions, current_prices)
                     alloc_cash = allocation_mgr.spendable_cash(broker_cash)
                     tier_notes = portfolio.sync_tier_positions(

@@ -15,6 +15,7 @@ import math
 import os
 import re
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,11 +33,7 @@ def _normalize_sell_fill(ticker: str, fill: FillResult, pos: dict) -> FillResult
     reference needed to disambiguate.
     """
     ref_pence = float(pos.get("fill_price", 0.0) or 0.0) * PENCE_PER_POUND
-    return FillResult(
-        ticker=fill.ticker, action=fill.action,
-        fill_price=normalize_fill_price(ticker, fill.fill_price, ref_pence),
-        quantity=fill.quantity, timestamp=fill.timestamp,
-    )
+    return replace(fill, fill_price=normalize_fill_price(ticker, fill.fill_price, ref_pence))
 
 
 def _place_order_with_retry(
@@ -265,6 +262,8 @@ def _execute_sell(
             return False, None, f"Order not filled for {ticker}"
         fill = _normalize_sell_fill(ticker, fill, pos)
         portfolio.record_exit(ticker, fill, exit_type="strategy_exit")
+        if fill.partial:
+            logger.warning(f"{ticker}: only {fill.quantity:g} of {qty:g} sold — the rest is still held")
         return True, fill, ""
     except Exception as e:
         return False, None, str(e)
@@ -370,6 +369,8 @@ def _execute_sell_all(
                     errors.append(f"{ticker}: order not filled")
                 elif sold is not False:
                     fills.append(sold)
+                    if sold.partial:
+                        errors.append(f"{ticker}: only {sold.quantity:g} sold, the rest is still held")
                 continue
             fill = _place_order_with_retry(broker, OrderRequest(ticker, "SELL", qty), logger)
             if fill is None:
@@ -378,6 +379,8 @@ def _execute_sell_all(
             fill = _normalize_sell_fill(ticker, fill, pos)
             portfolio.record_exit(ticker, fill, exit_type="strategy_exit")
             fills.append(fill)
+            if fill.partial:
+                errors.append(f"{ticker}: only {fill.quantity:g} of {qty:g} sold, the rest is still held")
         except Exception as e:
             logger.warning(f"{ticker}: manual sell failed: {e}")
             errors.append(f"{ticker}: {str(e)}")
@@ -640,6 +643,7 @@ def process_manual_commands(
                 traded = True
             else:
                 logger.error(f"  Command {cmd_id}: SELL_ALL failed: {summary}")
+                traded = traded or bool(fills)  # what did sell must reach the saved ledger
                 _write_result(
                     cmd, "error",
                     commands_dir / "results",

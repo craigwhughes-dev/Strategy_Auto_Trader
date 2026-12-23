@@ -79,6 +79,12 @@ RATE_LIMIT_MAX_WAIT_SECONDS = 30.0
 # deadline and cancel an order that was simply taking a while, not stuck (2026-10-19 CSH2.L buy).
 ORDER_POLL_INTERVAL_SECONDS = 3.0
 
+# T212 drops a filled order from the by-id endpoint, so it reads 404 and never FILLED (every fill in the
+# live and demo logs to 2026-12-23: 25 of 25). While an order reads 404, the holding is checked this often
+# instead of only at the fill deadline, which made each fill cost the full 5 minutes. Slower than the order
+# poll because the positions endpoint is rate limited too.
+POSITION_CHECK_INTERVAL_SECONDS = 6.0
+
 # Separate from the raw per-HTTP-request timeout: a single rate-limited order-status check can
 # itself consume up to ~65s inside _request()'s own retry/backoff loop (RATE_LIMIT_RETRIES=4,
 # doubling from RATE_LIMIT_BACKOFF_SECONDS, capped at RATE_LIMIT_MAX_WAIT_SECONDS each) before it
@@ -304,10 +310,15 @@ class T212Adapter:
                 return {}
             raise
 
-    def _poll_order(self, order_id: int, deadline: float) -> dict:
-        """Poll GET .../orders/{id} until a terminal status or the deadline."""
+    def _poll_order(self, order_id: int, deadline: float,
+                    fill_from_position: Callable[[], FillResult | None]) -> tuple[dict, FillResult | None]:
+        """Poll GET .../orders/{id} until a terminal status, a fill seen in the holding, or the deadline.
+
+        Returns the last order read, and the fill when it was the holding that proved it.
+        """
         order = self._get_order(order_id)
         status = order.get("status")
+        last_check = time.monotonic()
         while (
             status != _FILLED_STATUS
             and status not in _TERMINAL_NON_FILL_STATUSES
@@ -316,7 +327,45 @@ class T212Adapter:
             time.sleep(min(ORDER_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
             order = self._get_order(order_id)
             status = order.get("status")
-        return order
+            # Only while the order is unreadable: one that still reads NEW is working, not filled
+            if status is None and time.monotonic() - last_check >= POSITION_CHECK_INTERVAL_SECONDS:
+                try:
+                    fill = fill_from_position()
+                except (RuntimeError, OSError) as e:  # the deadline check still decides
+                    logger.warning(f"Position check for order {order_id} failed, still polling: {e}")
+                    fill = None
+                if fill is not None:
+                    return order, fill
+                last_check = time.monotonic()
+        return order, None
+
+    def _fill_from_position(self, req: OrderRequest, order_id: int, baseline_qty: float | None) -> FillResult | None:
+        """The order's full fill if the holding has moved by exactly its size, else None.
+
+        The price is the holding's current price: T212 never returned the order's own.
+        """
+        if baseline_qty is None:
+            return None
+        self._positions_cache = None
+        positions = self._cached_positions()
+        held = positions.get(req.ticker, {})
+        post_qty = held.get("quantity", 0.0)
+        signed_qty = req.quantity if req.action == "BUY" else -req.quantity
+        if abs(post_qty - (baseline_qty + signed_qty)) >= 1e-4:
+            return None
+        fill_price = float(held.get("currentPrice") or 0.0)
+        logger.info(
+            f"T212 order {order_id} {req.action} {req.ticker} confirmed by position: "
+            f"{baseline_qty:g} -> {post_qty:g}, matching the requested fill — treating "
+            f"as filled at ~{fill_price} (approximate: no fill price was ever returned)"
+        )
+        return FillResult(
+            ticker=req.ticker,
+            action=req.action,
+            fill_price=fill_price,
+            quantity=req.quantity,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        )
 
     def place_order(self, req: OrderRequest) -> FillResult | None:
         t212_ticker(req.ticker, self._symbol_map)  # unmapped tickers fail here, before anything is sent
@@ -413,7 +462,10 @@ class T212Adapter:
         logger.info(f"T212 accepted {req.action} {req.ticker} qty={req.quantity} as order {order_id}")
 
         deadline = time.monotonic() + self._fill_timeout
-        order = self._poll_order(order_id, deadline)
+        order, fill = self._poll_order(
+            order_id, deadline, lambda: self._fill_from_position(req, order_id, baseline_qty))
+        if fill is not None:
+            return fill
         status = order.get("status")
 
         if status == _FILLED_STATUS:
@@ -432,29 +484,12 @@ class T212Adapter:
                 # With a baseline to compare against, ask the position itself before assuming
                 # nothing happened: it is unaffected by which kind of 404 the order endpoint gave us.
                 if baseline_qty is not None:
-                    self._positions_cache = None
-                    post_positions = self._fetch_positions()
-                    post_qty = post_positions.get(req.ticker, {}).get("quantity", 0.0)
-                    if abs(post_qty - (baseline_qty + signed_qty)) < 1e-4:
-                        fill_price = float(post_positions.get(req.ticker, {}).get("currentPrice") or 0.0)
-                        logger.info(
-                            f"T212 order {order_id} {req.action} {req.ticker} never reached a terminal "
-                            f"status (last status={status}) but the broker position moved "
-                            f"{baseline_qty:g} -> {post_qty:g}, matching the requested fill — treating "
-                            f"as filled at ~{fill_price} (approximate: no fill price was ever returned)"
-                        )
-                        self._positions_cache = post_positions
-                        self._positions_cache_at = time.monotonic()
-                        return FillResult(
-                            ticker=req.ticker,
-                            action=req.action,
-                            fill_price=fill_price,
-                            quantity=req.quantity,
-                            timestamp=datetime.now(timezone.utc).isoformat(),
-                        )
-                    self._positions_cache = post_positions
-                    self._positions_cache_at = time.monotonic()
-                    position_price = float(post_positions.get(req.ticker, {}).get("currentPrice") or 0.0)
+                    fill = self._fill_from_position(req, order_id, baseline_qty)
+                    if fill is not None:
+                        return fill
+                    held = self._cached_positions().get(req.ticker, {})
+                    post_qty = held.get("quantity", 0.0)
+                    position_price = float(held.get("currentPrice") or 0.0)
                     if not filled:
                         # The order read showed no filled quantity: infer it from the holding, but
                         # only a move in the order's direction and within its size is this order's.

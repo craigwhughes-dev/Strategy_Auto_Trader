@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import date
 import logging
+from unittest import mock
 
 import pytest
 
 from Strategy_Auto_Trader.allocation.allocation_manager import MultiTierAllocationManager
+from Strategy_Auto_Trader.broker.portfolio import PortfolioManager
 from Strategy_Auto_Trader.broker.types import FillResult, InsufficientFundsError
 from Strategy_Auto_Trader.markov_cli import live_daemon
 
@@ -227,9 +229,37 @@ def test_late_fill_is_credited_only_while_switching():
     assert m.cash_budget == pytest.approx(10_000, rel=1e-3)
 
 
+def test_full_cycle_with_the_real_ledger(alerts, monkeypatch, tmp_path):
+    """process_cycle against a real PortfolioManager: a stubbed ledger hid a crash that blocked every rebalance."""
+    m, acct, state = _mgr("CSH2.L", max_order_gbp=0.0, cash=50.0), _in_cash(), {"cursors": {}}
+    state["last_shadow_update_date"] = date.today().isoformat()
+    ledger = PortfolioManager(60_000, tmp_path / "execution_state.json")
+    broker = mock.Mock()
+    broker.is_connected.return_value = True
+    broker.get_last_price.side_effect = lambda t: PRICES[t] * 100  # T212 quotes LSE lines in pence
+    broker.get_available_cash.side_effect = lambda: acct.cash
+    broker.get_open_positions.side_effect = lambda: dict(acct.positions)
+    broker.place_order.side_effect = acct.place_order
+    monkeypatch.setattr(m, "_get_vix_current", lambda fetcher: 25.0)
+    monkeypatch.setattr(m, "_get_vxn_current", lambda fetcher: CALM)
+    monkeypatch.setattr(live_daemon, "load_in_scope_tickers", lambda *a: [])
+    monkeypatch.setattr(live_daemon, "update_vvix_band", lambda *a, **k: "base")
+    monkeypatch.setattr(live_daemon, "get_current_ivi", lambda *a: None)
+    monkeypatch.setattr(live_daemon, "process_manual_commands_wrapper", lambda *a: None)
+    monkeypatch.setattr(live_daemon, "_write_app_status_snapshot_safe", lambda *a, **k: None)
+
+    live_daemon.process_cycle(
+        "ftse", {}, {"daytime": {"max_seconds_per_cycle": 60, "cycle_buffer_minutes": 0}}, state,
+        portfolio=ledger, broker=broker, logger=LOG, allocation_mgr=m, tier_mode=True)
+
+    assert acct.value("EQGB.L") > 55_000
+    assert ledger.positions["EQGB.L"]["quantity"] == pytest.approx(acct.positions["EQGB.L"])
+    assert ledger.positions["CSH2.L"]["quantity"] == pytest.approx(acct.positions["CSH2.L"])
+
+
 def test_max_order_config():
     assert MultiTierAllocationManager.from_config({"max_order_gbp": 20000}).max_order_gbp == 20_000
-    assert MultiTierAllocationManager().max_order_gbp == 10_000
+    assert MultiTierAllocationManager().max_order_gbp == 0  # chunking is opt-in
     with pytest.raises(ValueError, match="max_order_gbp"):
         MultiTierAllocationManager(max_order_gbp=-1)
 

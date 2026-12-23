@@ -412,12 +412,12 @@ def execute_signals(
             fill = FillResult(
                 ticker=fill.ticker, action=fill.action,
                 fill_price=normalize_fill_price(ticker, fill.fill_price, signal["quote_close"]),
-                quantity=fill.quantity, timestamp=fill.timestamp,
+                quantity=fill.quantity, timestamp=fill.timestamp, partial=fill.partial,
             )
             portfolio.record_exit(ticker, fill, signal_price=signal["close"],
                                 exit_type="strategy_exit")
             limit_tracker.record_sell()
-            sells.append(f"{ticker} x{qty} @ {fill.fill_price:.2f}"
+            sells.append(f"{ticker} x{fill.quantity:g} @ {fill.fill_price:.2f}"
                          f"{_slippage_tag(signal['close'], fill.fill_price, 'SELL')}")
             resolved.add(ticker)
         except Exception as e:

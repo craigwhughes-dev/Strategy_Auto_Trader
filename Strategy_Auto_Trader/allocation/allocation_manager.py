@@ -34,8 +34,8 @@ config/overnight_strategy.json (see `from_config`); nothing is hard-coded in the
 
 Rebalance: if target asset differs from current, generate sell (current) + buy (target) orders.
 `current_asset` is the tier decided on; `switch_pending` stays True until the old tier has actually been
-sold down, so a sell that did not fill (or part-filled) is re-sent on the next cycle. Orders are sent in
-chunks of at most `max_order_gbp` (see order_execution.py).
+sold down, so a sell that did not fill (or part-filled) is re-sent on the next cycle. Orders are sent whole
+unless `max_order_gbp` is set, which caps each one (see order_execution.py).
 """
 
 from __future__ import annotations
@@ -144,7 +144,7 @@ class MultiTierAllocationManager:
         vxn_stressed_enter: float | None = None,
         vxn_stressed_exit: float | None = None,
         min_hold_gbp: float = 10.0,
-        max_order_gbp: float = 10_000.0,
+        max_order_gbp: float = 0.0,
         ftse_vol_gate_enabled: bool = False,
         ftse_vol_window: float = 5.0,
         ftse_vol_enter: float = 0.50,
@@ -185,7 +185,8 @@ class MultiTierAllocationManager:
             min_hold_gbp: every tier asset is held at this GBP value and the target takes the rest
                 (fractional units, see `_rebalance_tiers`). Must be > 0.
             max_order_gbp: largest single order sent to the broker; bigger trades go as consecutive
-                chunks, each sent once the previous one has filled. 0 sends every trade whole.
+                chunks, each sent once the previous one has filled. 0 (default) sends every trade whole:
+                single orders of ~£65k filled in full on 2026-12-23, so size was not what stalled fills.
             ftse_vol_gate_enabled: when True, tier 3 (ISF.L) is gated on a caller-supplied
                 realized-vol reading (deadbanded by ftse_vol_enter/ftse_vol_exit) instead of VIX.
                 Default False reproduces the pre-existing VIX-gated tier 3 exactly — this class
