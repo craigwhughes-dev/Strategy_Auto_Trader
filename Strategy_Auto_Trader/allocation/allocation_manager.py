@@ -33,6 +33,9 @@ All thresholds and the VIX/VXN refresh timing come from the `tier_allocation` se
 config/overnight_strategy.json (see `from_config`); nothing is hard-coded in the daemon.
 
 Rebalance: if target asset differs from current, generate sell (current) + buy (target) orders.
+`current_asset` is the tier decided on; `switch_pending` stays True until the old tier has actually been
+sold down, so a sell that did not fill (or part-filled) is re-sent on the next cycle. Orders are sent in
+chunks of at most `max_order_gbp` (see order_execution.py).
 """
 
 from __future__ import annotations
@@ -56,7 +59,7 @@ _NUMBER_KEYS = frozenset({
     "index_refresh_seconds", "index_max_outage_seconds", "commission_pct",
     "vvix_edge_low", "vvix_edge_high", "vvix_confirm_days",
     "vxn_calm_enter", "vxn_calm_exit", "vxn_stressed_enter", "vxn_stressed_exit",
-    "min_hold_gbp", "ftse_vol_window", "ftse_vol_enter", "ftse_vol_exit",
+    "min_hold_gbp", "max_order_gbp", "ftse_vol_window", "ftse_vol_enter", "ftse_vol_exit",
     "ivi_enter", "ivi_exit",
 })
 _BOOL_KEYS = frozenset({"lower_tiers_enabled", "ftse_vol_gate_enabled", "ftse_ivi_gate_enabled"})
@@ -141,6 +144,7 @@ class MultiTierAllocationManager:
         vxn_stressed_enter: float | None = None,
         vxn_stressed_exit: float | None = None,
         min_hold_gbp: float = 10.0,
+        max_order_gbp: float = 10_000.0,
         ftse_vol_gate_enabled: bool = False,
         ftse_vol_window: float = 5.0,
         ftse_vol_enter: float = 0.50,
@@ -180,6 +184,8 @@ class MultiTierAllocationManager:
                 narrower than the base pair. Same None-means-no-effect default as the calm pair.
             min_hold_gbp: every tier asset is held at this GBP value and the target takes the rest
                 (fractional units, see `_rebalance_tiers`). Must be > 0.
+            max_order_gbp: largest single order sent to the broker; bigger trades go as consecutive
+                chunks, each sent once the previous one has filled. 0 sends every trade whole.
             ftse_vol_gate_enabled: when True, tier 3 (ISF.L) is gated on a caller-supplied
                 realized-vol reading (deadbanded by ftse_vol_enter/ftse_vol_exit) instead of VIX.
                 Default False reproduces the pre-existing VIX-gated tier 3 exactly — this class
@@ -202,6 +208,8 @@ class MultiTierAllocationManager:
         """
         if min_hold_gbp <= 0:
             raise ValueError(f"min_hold_gbp ({min_hold_gbp}) must be > 0")
+        if max_order_gbp < 0:
+            raise ValueError(f"max_order_gbp ({max_order_gbp}) must be >= 0 (0 = no chunking)")
         if vxn_exit_threshold is None:
             vxn_exit_threshold = vxn_threshold
         if vxn_exit_threshold < vxn_threshold:
@@ -246,6 +254,7 @@ class MultiTierAllocationManager:
         self.vxn_stressed_enter = vxn_stressed_enter
         self.vxn_stressed_exit = vxn_stressed_exit
         self.min_hold_gbp = min_hold_gbp
+        self.max_order_gbp = max_order_gbp
         self.ftse_vol_gate_enabled = ftse_vol_gate_enabled
         self.ftse_vol_window = ftse_vol_window
         self.ftse_vol_enter = ftse_vol_enter
@@ -254,6 +263,8 @@ class MultiTierAllocationManager:
         self.ivi_enter = ivi_enter
         self.ivi_exit = ivi_exit
         self.current_asset = "VUSA"  # Default starting position
+        self.switch_pending = False  # a tier change was ordered and the old tier is not yet sold down
+        self.allocatable_cash = 0.0  # cash the last rebalance() was allowed to spend
         self.current_price = None  # Snapshot of entry price for tracking
         self.last_rebalance_date = None
         self._last_known_cash = None  # Track cash for detecting user deposits
@@ -587,8 +598,13 @@ class MultiTierAllocationManager:
         Min-hold keeps every enabled tier at the minimum, so several tiers are held at once. The
         target holds the rest, so it is the largest. Disabled tiers are ignored entirely. If an
         enabled held tier has no price, the value cannot be compared, so current_asset is left unchanged.
+        An unfinished switch restored from the last run also keeps current_asset: the largest holding may
+        be either side of it, and re-deciding from that would leave the unsold part behind.
         """
         log = log or _log
+        if self.switch_pending:
+            log.warning(f"Allocation: switch to {self.current_asset} was unfinished at the last shutdown — resuming it")
+            return
         enabled = self.enabled_assets()
         held = {a: float(positions.get(a) or 0) for a in enabled if float(positions.get(a) or 0) > 0}
         if not held:
@@ -612,11 +628,37 @@ class MultiTierAllocationManager:
         return min(broker_cash, self.cash_budget)
 
     def note_fill(self, action: str, value: float) -> None:
-        """Track a min-hold fill against the budget: buys spend it, sells replenish it."""
-        if self.cash_budget is None:
+        """Track a min-hold fill against the budget: buys spend it, sells replenish it.
+
+        The deposit baseline moves too, so proceeds of our own sells are not mistaken for a deposit
+        and held back for an hour by `_filter_cash_for_allocation`.
+        """
+        rate = self.commission_pct / 100
+        change = value * (1 - rate) if action == "SELL" else -value * (1 + rate)
+        if self._last_known_cash is not None:
+            self._last_known_cash = max(0.0, self._last_known_cash + change)
+        if self.cash_budget is not None:
+            self.cash_budget = max(0.0, self.cash_budget + change)
+
+    def note_unseen_fills(self, ledger_units: dict[str, float], broker_units: dict[str, float],
+                          prices: dict[str, float | None]) -> None:
+        """Count fills of an unfinished switch that the daemon never saw confirmed.
+
+        An order can fill after its cancel was requested; the broker's holding then differs from the
+        ledger's. Without this the proceeds stay outside the cash budget until the next restart. Only
+        while switching, and only sells of the old tier or buys of the new one: anything else is manual.
+        """
+        if not self.switch_pending:
             return
-        net = value * (1 - self.commission_pct / 100)
-        self.cash_budget = max(0.0, self.cash_budget + (net if action == "SELL" else -value * (1 + self.commission_pct / 100)))
+        for asset in self.enabled_assets():
+            price = prices.get(asset)
+            if not price or price <= 0:
+                continue
+            moved = float(broker_units.get(asset) or 0) - float(ledger_units.get(asset) or 0)
+            if asset == self.current_asset and moved > 0:
+                self.note_fill("BUY", moved * price)
+            elif asset != self.current_asset and moved < 0:
+                self.note_fill("SELL", -moved * price)
 
     def _rebalance_tiers(
         self,
@@ -629,7 +671,8 @@ class MultiTierAllocationManager:
     ) -> list[AllocationOrder]:
         """Rebalance tier assets: every tier asset is held at `min_hold_gbp`, the target takes the rest.
 
-        On a tier change the other assets are trimmed or topped to the minimum. Otherwise they keep any
+        On a tier change, and on later cycles until it has completed, the other assets are trimmed or
+        topped to the minimum. Otherwise they keep any
         value above it, and only the shortfall below it is bought. Either way the target takes what the
         others leave, so spare cash is invested and daily price drift does not trade.
         Quantities are rounded to 2 dp, which T212 accepts for every mapped tier asset. Sells come
@@ -652,9 +695,10 @@ class MultiTierAllocationManager:
         # Enabled others sit at the minimum on a tier change. Disabled tiers are only ever topped up to the
         # minimum, never trimmed. Otherwise others keep any value above it. The target takes what the others
         # leave, so spare cash is invested without trading on price drift.
+        switching = signal.needs_rebalance or self.switch_pending
         desired = {}
         for a in others:
-            if a in enabled and signal.needs_rebalance:
+            if a in enabled and switching:
                 desired[a] = self.min_hold_gbp
             else:
                 desired[a] = max(held_value[a], self.min_hold_gbp)
@@ -665,6 +709,13 @@ class MultiTierAllocationManager:
             units = round((desired[asset] - held_value[asset]) / current_price[asset], 2)
             if abs(units) * current_price[asset] >= MIN_TRADE_GBP:
                 trades[asset] = units
+
+        # Pending until a later cycle reads holdings with nothing material left to trim (2 dp rounding of a
+        # high-priced unit alone can leave a few pounds)
+        self.switch_pending = switching and any(
+            -units * current_price[a] >= self.min_hold_gbp
+            for a, units in trades.items() if a != target and a in enabled)
+        self.allocatable_cash = allocatable_cash
 
         orders: list[AllocationOrder] = []
         # Market buys fill at the ask, above the quoted price, and T212 rejects a buy that exceeds free cash
@@ -788,6 +839,7 @@ class MultiTierAllocationManager:
             "vvix_band": self._last_vvix_band,
             "tier_num": self._last_tier_num,
             "target_asset": self._last_target_asset,
+            "switch_pending": self.switch_pending,
             "action": self._last_action,
             "signal_date": self._last_signal_date.isoformat() if self._last_signal_date else None,
             "tier_active_since": self._tier_active_since.isoformat() if self._tier_active_since else None,
@@ -802,6 +854,9 @@ class MultiTierAllocationManager:
         self._last_vvix_band = data.get("vvix_band", "base")
         self._last_tier_num = data.get("tier_num")
         self._last_target_asset = data.get("target_asset")
+        if data.get("switch_pending") and self._last_target_asset in self.enabled_assets():
+            self.current_asset = self._last_target_asset
+            self.switch_pending = True
         self._last_action = data.get("action")
         signal_date = data.get("signal_date")
         self._last_signal_date = date.fromisoformat(signal_date) if signal_date else None
@@ -972,6 +1027,7 @@ class MultiTierAllocationManager:
 
         return {
             "current_asset": self.current_asset,
+            "switch_pending": self.switch_pending,
             "current_price": self.current_price,
             "last_rebalance_date": self.last_rebalance_date.isoformat() if self.last_rebalance_date else None,
             "data_outage": self._data_outage,

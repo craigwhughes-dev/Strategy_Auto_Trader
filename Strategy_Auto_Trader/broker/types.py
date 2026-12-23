@@ -38,6 +38,7 @@ class FillResult:
     fill_price: float
     quantity: float
     timestamp: str    # ISO-8601 UTC
+    partial: bool = False  # timed out part-filled: `quantity` is what traded, the rest was cancelled
 
 
 @dataclass

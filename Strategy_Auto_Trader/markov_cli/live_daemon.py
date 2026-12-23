@@ -1573,10 +1573,14 @@ def process_cycle(
 
                 if all(current_prices.get(t) is not None for t in required_prices):
                     # Tier holdings live at the broker, not in the ledger, so the broker is the source of truth
-                    alloc_cash = allocation_mgr.spendable_cash(broker.get_available_cash())
+                    broker_cash = broker.get_available_cash()
                     alloc_positions = broker.get_open_positions()
                     # Ledger follows the broker for tier holdings before anything is placed against them
                     from ..allocation.allocation_manager import ASSET_TIERS
+                    allocation_mgr.note_unseen_fills(
+                        {t: (portfolio.positions().get(t) or {}).get("quantity", 0.0) for t in ASSET_TIERS},
+                        alloc_positions, current_prices)
+                    alloc_cash = allocation_mgr.spendable_cash(broker_cash)
                     tier_notes = portfolio.sync_tier_positions(
                         alloc_positions, current_prices, list(ASSET_TIERS), market_name, "GBP")
                     for note in tier_notes:
@@ -1609,63 +1613,18 @@ def process_cycle(
                                 logger.warning(f"Shadow benchmark update failed: {_shadow_err}")
                         daemon_state["last_shadow_update_date"] = today.isoformat()
                         save_daemon_state(daemon_state)
-                    from ..broker.symbols import normalize_fill_price
-                    from ..broker.types import FillResult
-                    # Halt still allows exiting a tier position (frees capital,
-                    # reduces exposure) — only new BUYs are blocked, same as the
-                    # per-ticker round-robin path's allow_new_entries gate.
-                    allow_new_entries = not (
-                        daemon_state.get("halt_new_entries") or daemon_state.get("paused_by_user")
-                    )
-                    for order in orders:
-                        # Same interleave as the must-run/round-robin loops: a single order's
-                        # own fill-poll can block up to fill_timeout (180s), so refresh the
+                    def _between_orders() -> None:
+                        # A single order's own fill-poll can block up to fill_timeout, so refresh the
                         # heartbeat and pick up manual commands before each one, not only after
                         # the whole orders list (and whole cycle) has resolved.
                         process_manual_commands_wrapper(config, portfolio, broker, logger, daemon_state)
                         _write_app_status_snapshot_safe(portfolio, daemon_state, config, last_cycle_hour, logger,
                                                        allocation_mgr=allocation_mgr, tier_mode=tier_mode)
-                        if order.action == "BUY" and not allow_new_entries:
-                            logger.warning(
-                                f"[{market_name}] Allocation: new entries halted — skipping "
-                                f"BUY {order.quantity} {order.ticker}"
-                            )
-                            continue
-                        # Gate on the order's OWN exchange hours, not whichever
-                        # market's cycle happens to be running — an LSE ticker
-                        # (ISF.L/CSH2.L/EQGB.L) targeted from the sp500 cycle
-                        # (open 14:30-21:00 London) must still wait for LSE
-                        # hours (08:00-16:30 London), or the GTC market order
-                        # rests unrouted and gets self-cancelled by the
-                        # broker's fill-timeout below — silently dropping the
-                        # rebalance instead of deferring it to next LSE open.
-                        order_market_name = _exchange_market_name_for_ticker(order.ticker)
-                        order_market_cfg = config.get("markets", {}).get(order_market_name)
-                        if order_market_cfg and not is_trading_hours(
-                            order_market_cfg, logger, market_name=order_market_name, quiet=True
-                        ):
-                            logger.info(
-                                f"[{market_name}] Allocation: {order.ticker}'s exchange "
-                                f"({order_market_name}) closed — deferring "
-                                f"{order.action} {order.quantity} {order.ticker} to next open"
-                            )
-                            continue
-                        fill = _place_allocation_order(broker, order, logger, market_name)
-                        if fill is None:
-                            logger.warning(
-                                f"[{market_name}] Allocation order not filled: "
-                                f"{order.action} {order.quantity} {order.ticker}"
-                            )
-                            continue
-                        quote_pence = (current_prices.get(order.ticker) or 0.0) * 100
-                        fill = FillResult(
-                            ticker=fill.ticker, action=fill.action,
-                            fill_price=normalize_fill_price(order.ticker, fill.fill_price, quote_pence),
-                            quantity=fill.quantity, timestamp=fill.timestamp,
-                        )
-                        allocation_mgr.note_fill(order.action, fill.fill_price * fill.quantity)
-                        portfolio.record_tier_fill(order.ticker, fill, order.action, market_name, "GBP")
-                        portfolio.save()
+
+                    _execute_allocation_orders(
+                        orders, allocation_mgr, broker, portfolio, config, daemon_state,
+                        current_prices, market_name, logger, before_order=_between_orders,
+                    )
                 else:
                     _missing = [t for t in required_prices if current_prices.get(t) is None]
                     logger.warning(f"[{market_name}] Allocation: missing required prices for {_missing} — skipping rebalance")
@@ -1787,6 +1746,77 @@ def retry_cold_start_seed_buys(
         now + timedelta(seconds=_SEED_BUY_RETRY_COOLDOWN_SECONDS)
     ).isoformat()
     save_daemon_state(daemon_state)
+
+
+def _execute_allocation_orders(
+    orders: list, allocation_mgr, broker, portfolio, config: dict, daemon_state: dict,
+    current_prices: dict, market_name: str, logger: logging.Logger, before_order: Callable[[], None],
+) -> list:
+    """Send one rebalance's orders in chunks, record every fill, and alert if any stopped short."""
+    from dataclasses import replace
+    from ..allocation.order_execution import execute_orders
+    from ..broker.symbols import normalize_fill_price
+
+    def can_trade(order) -> bool:
+        before_order()
+        # Halt still allows exiting a tier position (frees capital, reduces exposure) — only new
+        # BUYs are blocked, same as the per-ticker round-robin path's allow_new_entries gate.
+        # Read per order, so a pause sent part way through a switch stops the remaining buys.
+        if order.action == "BUY" and (daemon_state.get("halt_new_entries") or daemon_state.get("paused_by_user")):
+            logger.warning(f"[{market_name}] Allocation: new entries halted — skipping "
+                           f"BUY {order.quantity} {order.ticker}")
+            return False
+        # Gate on the order's OWN exchange hours, not whichever market's cycle happens to be
+        # running — an LSE ticker (ISF.L/CSH2.L/EQGB.L) targeted from the sp500 cycle (open
+        # 14:30-21:00 London) must still wait for LSE hours (08:00-16:30 London), or the market
+        # order rests unrouted and gets self-cancelled by the broker's fill timeout.
+        order_market_name = _exchange_market_name_for_ticker(order.ticker)
+        order_market_cfg = config.get("markets", {}).get(order_market_name)
+        if order_market_cfg and not is_trading_hours(
+            order_market_cfg, logger, market_name=order_market_name, quiet=True
+        ):
+            logger.info(f"[{market_name}] Allocation: {order.ticker}'s exchange ({order_market_name}) closed — "
+                        f"deferring {order.action} {order.quantity} {order.ticker} to next open")
+            return False
+        return True
+
+    def place(order):
+        fill = _place_allocation_order(broker, order, logger, market_name)
+        if fill is None:
+            logger.warning(f"[{market_name}] Allocation order not filled: "
+                           f"{order.action} {order.quantity} {order.ticker}")
+            return None
+        quote_pence = (current_prices.get(order.ticker) or 0.0) * 100
+        price = normalize_fill_price(order.ticker, fill.fill_price, quote_pence)
+        if price <= 0:  # filled, but T212 returned no price: value it at the quote, not at nothing
+            price = current_prices[order.ticker]
+        fill = replace(fill, fill_price=price)
+        allocation_mgr.note_fill(order.action, fill.fill_price * fill.quantity)
+        portfolio.record_tier_fill(order.ticker, fill, order.action, market_name, "GBP")
+        portfolio.save()
+        return fill
+
+    progress = execute_orders(
+        orders, current_prices, allocation_mgr.allocatable_cash, allocation_mgr.max_order_gbp,
+        allocation_mgr.commission_pct, place, can_trade, logger,
+    )
+
+    short = [(p.order.action, p.order.ticker, p.order.quantity * p.price, p.filled * p.price)
+             for p in progress if p.shortfall]
+    if short:
+        target = allocation_mgr.current_asset
+        logger.error(f"[{market_name}] Allocation incomplete (target {target}), retrying next cycle: "
+                     + "; ".join(f"{a} {t} £{done:,.0f} of £{planned:,.0f}" for a, t, planned, done in short))
+        alert_key = f"{datetime.now(timezone.utc).date().isoformat()}:{target}"
+        if daemon_state.get("last_incomplete_switch_alert") != alert_key:
+            try:
+                from ..output.emailer import send_incomplete_switch_alert
+                send_incomplete_switch_alert(target, short)
+                daemon_state["last_incomplete_switch_alert"] = alert_key
+                save_daemon_state(daemon_state)
+            except Exception as e:
+                logger.error(f"Incomplete-switch alert send failed: {e}")
+    return progress
 
 
 def _place_allocation_order(broker, order, logger, market_name):

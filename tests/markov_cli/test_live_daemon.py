@@ -883,6 +883,9 @@ def test_process_cycle_interleaves_manual_commands_and_snapshot_between_tier_ord
     allocation_mgr.vvix_edge_low = 25.0
     allocation_mgr.vvix_edge_high = 30.0
     allocation_mgr.vvix_confirm_days = 2
+    allocation_mgr.allocatable_cash = 1000.0
+    allocation_mgr.max_order_gbp = 10_000.0
+    allocation_mgr.commission_pct = 0.05
     allocation_mgr.enabled_assets.return_value = ["EQGB.L"]
     allocation_mgr.rebalance.return_value = [
         AllocationOrder(ticker="EQGB.L", action="SELL", quantity=0.01),

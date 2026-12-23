@@ -603,6 +603,31 @@ def send_nightly_position_pnl(positions: list[dict]) -> None:
     logger.info(f"  Nightly position P&L email sent: {subject}")
 
 
+def send_incomplete_switch_alert(target: str, shortfalls: list[tuple[str, str, float, float]]) -> None:
+    """Alert that a tier rebalance stopped before its orders were complete.
+
+    `shortfalls` holds (action, ticker, planned GBP, filled GBP) for each order that stopped early.
+    The caller limits this to one per target per day."""
+    rows = "".join(
+        f'<p style="color:#ddd;margin:4px 0">{action} <strong>{ticker}</strong>: '
+        f'&pound;{filled:,.0f} of &pound;{planned:,.0f} filled</p>'
+        for action, ticker, planned, filled in shortfalls
+    )
+    html = f"""<html><body style="margin:0;padding:20px;background:#0f1117;font-family:system-ui,sans-serif;color:#e0e0e0">
+<div style="max-width:700px;margin:0 auto">
+  <h1 style="color:#ef9a9a;margin:0 0 4px">Tier orders incomplete</h1>
+  <div style="color:#888;margin-bottom:16px">Target tier: {target}</div>
+  <div style="background:#2a1a1a;border:1px solid #4a2a2a;border-radius:8px;padding:12px 16px;margin:16px 0">{rows}</div>
+  <p style="color:#ddd">The remainder is retried on each hourly cycle while the market is open. Check the holdings in
+  Trading 212 if this persists.</p>
+  <p style="color:#888;font-size:0.85em">No further alerts will be sent for this target today.</p>
+</div></body></html>"""
+
+    subject = f"Tier orders incomplete: target {target}"
+    _send(subject, html)
+    logger.info(f"  Incomplete-switch alert sent: {subject}")
+
+
 def send_data_outage_alert(hours: float, current_asset: str) -> None:
     """Alert that VIX and VXN have both been unavailable long enough to force the allocator to cash.
 

@@ -369,6 +369,24 @@ class T212Adapter:
             except Exception as e:
                 logger.error(f"Could not cancel open {req.action} {req.ticker} order {order['id']}: {e}")
 
+    def _set_known_quantity(self, ticker: str, quantity: float) -> None:
+        """Set the timed-out-poll baseline to the holding a known fill leaves.
+
+        Orders for one ticker can follow each other with no position read between them (a tier
+        switch sent in chunks), so without this the next chunk would be compared with the holding
+        from before the previous chunk. Copies, because the TTL cache may share the dict.
+        """
+        if self._last_known_positions is None:
+            return
+        record = {**self._last_known_positions.get(ticker, {}), "quantity": quantity}
+        self._last_known_positions = {**self._last_known_positions, ticker: record}
+
+    @staticmethod
+    def _filled_quantity(order: dict) -> float | None:
+        """Units T212 says an order has filled, or None when the response does not carry it."""
+        value = order.get("filledQuantity")
+        return None if value is None else abs(float(value))
+
     def _place_market_order(self, req: OrderRequest, baseline_positions: dict | None) -> FillResult | None:
         code = t212_ticker(req.ticker, self._symbol_map)
         signed_qty = req.quantity if req.action == "BUY" else -req.quantity
@@ -401,7 +419,11 @@ class T212Adapter:
         if status == _FILLED_STATUS:
             logger.info(f"T212 filled order {order_id} {req.action} {req.ticker} qty={req.quantity} "
                         f"at {order.get('fillPrice') or order.get('averagePrice')}")
+            if baseline_qty is not None:
+                self._set_known_quantity(req.ticker, baseline_qty + signed_qty)
         if status != _FILLED_STATUS:
+            filled = self._filled_quantity(order)
+            position_price = 0.0
             if status not in _TERMINAL_NON_FILL_STATUSES:
                 # _get_order reads a 404 as "not visible yet", which is right immediately after
                 # placing but wrong once the order has already filled and T212 has archived it off
@@ -432,6 +454,12 @@ class T212Adapter:
                         )
                     self._positions_cache = post_positions
                     self._positions_cache_at = time.monotonic()
+                    position_price = float(post_positions.get(req.ticker, {}).get("currentPrice") or 0.0)
+                    if not filled:
+                        # The order read showed no filled quantity: infer it from the holding, but
+                        # only a move in the order's direction and within its size is this order's.
+                        moved = (post_qty - baseline_qty) * (1 if req.action == "BUY" else -1)
+                        filled = moved if 1e-4 < moved < req.quantity else 0.0
                 # No baseline, or position didn't move as expected — genuinely still open (or
                 # cancelled elsewhere). Cancel it ourselves rather than leave it resting unattended
                 # (mirrors ibkr_adapter.py).
@@ -439,19 +467,36 @@ class T212Adapter:
                     self._request("DELETE", f"/api/v0/equity/orders/{order_id}")
                 except Exception as e:
                     logger.warning(f"Cancel request failed for order {order_id}: {e}")
-                self._pending_cancels.append({
-                    "order_id": order_id,
-                    "ticker": req.ticker,
-                    "action": req.action,
-                    "quantity": req.quantity,
-                    "requested_at": time.monotonic(),
-                    "alerted": False,
-                })
+                if filled:
+                    # More can trade between the last poll and the cancel, so read the final amount
+                    try:
+                        final = self._get_order(order_id)
+                    except Exception as e:
+                        logger.warning(f"Could not re-read part-filled order {order_id} after cancel: {e}")
+                        final = {}
+                    filled = max(filled, self._filled_quantity(final) or 0.0)
+                    order = {**order, **final}
+                    status = order.get("status")
+                    if status == _FILLED_STATUS:
+                        filled = req.quantity
+                if not filled or status not in (_FILLED_STATUS, *_TERMINAL_NON_FILL_STATUSES):
+                    self._pending_cancels.append({
+                        "order_id": order_id,
+                        "ticker": req.ticker,
+                        "action": req.action,
+                        "quantity": req.quantity,
+                        "requested_at": time.monotonic(),
+                        "alerted": False,
+                    })
+                if filled:
+                    return self._partial_fill(req, order_id, order, filled, position_price, baseline_qty)
                 logger.warning(
                     f"Order not filled for {req.ticker}: cancel requested but "
                     f"unconfirmed (status={status}) — will keep checking each cycle"
                 )
                 return None
+            if filled:  # T212 ended the order itself after part of it traded
+                return self._partial_fill(req, order_id, order, filled, position_price, baseline_qty)
             logger.warning(f"Order not filled for {req.ticker}: status={status}, requested_qty={req.quantity}")
             return None
 
@@ -462,6 +507,26 @@ class T212Adapter:
             fill_price=fill_price,
             quantity=req.quantity,
             timestamp=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def _partial_fill(self, req: OrderRequest, order_id: int, order: dict, filled: float,
+                      position_price: float, baseline_qty: float | None) -> FillResult:
+        """Report the traded part of an order that did not complete, so its cash and units are counted."""
+        filled = min(filled, req.quantity)
+        partial = filled < req.quantity - 1e-4
+        self._positions_cache = None
+        if baseline_qty is not None:
+            self._set_known_quantity(req.ticker, baseline_qty + (filled if req.action == "BUY" else -filled))
+        logger.warning(f"T212 order {order_id} {req.action} {req.ticker} "
+                       f"{'part-' if partial else ''}filled: {filled:g} of {req.quantity:g}, "
+                       f"remainder cancelled (status={order.get('status')})")
+        return FillResult(
+            ticker=req.ticker,
+            action=req.action,
+            fill_price=float(order.get("fillPrice") or order.get("averagePrice") or position_price or 0.0),
+            quantity=filled,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            partial=partial,
         )
 
     def get_available_cash(self) -> float:
