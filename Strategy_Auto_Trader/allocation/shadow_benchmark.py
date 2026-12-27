@@ -36,7 +36,11 @@ def compute_shadow_benchmark(
     history = call_with_timeout_retry(_fetch)
     if history is None or history.empty:
         return None
-    closes = history["Close"]
+    # yfinance can return a NaN-close row for a market holiday. A NaN here reaches
+    # app_status.json as a bare NaN, which is invalid JSON and blanks the whole phone app.
+    closes = history["Close"].dropna()
+    if closes.empty:
+        return None
     entry_price = float(closes.iloc[0])
     latest_price = float(closes.iloc[-1])
     value_gbp = amount_gbp * latest_price / entry_price
