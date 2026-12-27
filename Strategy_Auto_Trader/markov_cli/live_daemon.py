@@ -28,6 +28,7 @@ try:
 except ImportError:
     psutil = None
 
+from ..core.market_holidays import early_close, is_market_holiday
 from ..core.profiles import (
     active_profile_name,
     list_profile_state_dirs,
@@ -801,15 +802,21 @@ def is_trading_hours(
     start_time = datetime.strptime(start_str, "%H:%M").time()
     end_time = datetime.strptime(end_str, "%H:%M").time()
 
-    is_open = start_time <= now.time() <= end_time
+    holiday = is_market_holiday(market_cfg["timezone"], now.date())
+    half_day_close = early_close(market_cfg["timezone"], now.date())
+    if half_day_close is not None and half_day_close < end_time:
+        end_time = half_day_close
+        end_str = f"{half_day_close:%H:%M} early close"
+
+    is_open = not holiday and start_time <= now.time() <= end_time
     if not is_open and not quiet:
         # Rate-limit "market closed" logs to once per hour per market
         _MARKET_CLOSED_LOG_INTERVAL = 3600  # seconds
         now_epoch = time.time()
         last_logged = _market_closed_logged.get(label, 0.0)
         if now_epoch - last_logged >= _MARKET_CLOSED_LOG_INTERVAL:
-            logger.debug(f"  Market {label}: outside hours "
-                         f"({start_str}-{end_str}), skipping")
+            reason = "exchange holiday" if holiday else f"outside hours ({start_str}-{end_str})"
+            logger.debug(f"  Market {label}: {reason}, skipping")
             _market_closed_logged[label] = now_epoch
     return is_open
 

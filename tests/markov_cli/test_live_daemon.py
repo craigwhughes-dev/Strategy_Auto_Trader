@@ -109,6 +109,25 @@ def test_is_trading_hours_weekend():
     assert result is False
 
 
+_LSE_CFG = {"timezone": "Europe/London", "trading_start": "08:00", "trading_end": "16:30"}
+_NYSE_CFG = {"timezone": "America/New_York", "trading_start": "09:30", "trading_end": "16:00"}
+
+
+@pytest.mark.parametrize("market_cfg,when,expected", [
+    (_LSE_CFG, (2026, 12, 25, 10, 0), False),
+    (_LSE_CFG, (2026, 12, 28, 10, 0), False),   # Boxing Day substitute
+    (_NYSE_CFG, (2026, 12, 28, 10, 0), True),   # New York trades that day
+    (_LSE_CFG, (2026, 12, 29, 10, 0), True),
+    (_LSE_CFG, (2026, 12, 31, 12, 30), True),   # early close is inclusive, like trading_end
+    (_LSE_CFG, (2026, 12, 31, 12, 31), False),
+    (_LSE_CFG, (2026, 12, 30, 12, 31), True),
+    (_NYSE_CFG, (2026, 11, 27, 13, 1), False),
+])
+def test_is_trading_hours_exchange_holidays_and_half_days(market_cfg, when, expected):
+    now = datetime(*when, tzinfo=ZoneInfo(market_cfg["timezone"]))
+    assert live_daemon.is_trading_hours(market_cfg, mock.Mock(), now=now, quiet=True) is expected
+
+
 def test_exchange_market_name_for_ticker_lse_suffix():
     """LSE-listed tickers (.L) map to the ftse market regardless of which
     market's cycle is currently evaluating them."""
