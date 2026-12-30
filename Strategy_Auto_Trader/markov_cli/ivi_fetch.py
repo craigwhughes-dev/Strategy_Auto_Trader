@@ -5,10 +5,17 @@ never imported directly into the daemon process -- same reasoning as
 ibkr_reconcile.py's subprocess isolation: this module's ib_async
 connection must never share the daemon's own event loop or execution
 connection. Prints {"vftse": <float>} as JSON on stdout on success.
+
+Logging goes to stderr, not stdout -- stdout is reserved for the single
+JSON result line _fetch_live_ivi_once parses. Without this, vftse_calculator's
+fetch_chain() INFO logs (qualified-contract and received-ticker-row counts
+per expiry) have no handler at all in this subprocess and are silently
+dropped, leaving a bare traceback as the only diagnostic on failure.
 """
 
 import argparse
 import json
+import logging
 import sys
 
 from ..ivi.vftse_calculator import connect, fetch_and_compute_ftse
@@ -24,6 +31,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--client-id", type=int, default=DEFAULT_CLIENT_ID)
     args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO, stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
     ib = connect(client_id=args.client_id)
     try:

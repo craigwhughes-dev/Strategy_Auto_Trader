@@ -2972,7 +2972,11 @@ def _fetch_live_ivi_once(config: dict) -> tuple[float | None, str | None]:
     except subprocess.TimeoutExpired:
         return None, "timed out"
     if result.returncode != 0:
-        return None, f"exited {result.returncode}: {result.stderr[-500:]}"
+        # ivi_fetch.py now logs fetch_chain's qualified-contract/received-row
+        # counts per expiry to stderr (see ivi_fetch.py) -- keep enough of the
+        # tail that those lines survive alongside the traceback, not just the
+        # traceback itself.
+        return None, f"exited {result.returncode}: {result.stderr[-4000:]}"
     try:
         return float(json.loads(result.stdout)["vftse"]), None
     except (ValueError, KeyError, json.JSONDecodeError) as exc:

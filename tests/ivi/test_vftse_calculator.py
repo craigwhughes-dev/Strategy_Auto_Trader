@@ -113,6 +113,19 @@ class TestCalculateSingleTermVariance:
         assert math.isfinite(variance)
         assert variance > 0
 
+    def test_raises_exact_message_when_every_row_is_zero_priced(self):
+        # Pins the message _fetch_live_ivi_once's stderr tail (and live_daemon's
+        # failure-reason log) surfaces when the chain qualified but nothing is
+        # quoted yet -- a refactor must not silently change this wording.
+        rows = [_row(90), _row(95), _row(100), _row(105), _row(110)]
+
+        with pytest.raises(ValueError, match=(
+            r"no strike has both a non-zero call and put price -- "
+            r"not enough quoted data to find the forward "
+            r"\(check the fetched chain actually has live bids, or that the market is open\)"
+        )):
+            calculate_single_term_variance(rows, T=1.0, R=0.0)
+
 
 def _priced_row(strike, call_price=0, put_price=0):
     return {"strike": strike, "call_price": call_price, "put_price": put_price}

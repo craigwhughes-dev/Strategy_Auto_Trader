@@ -429,6 +429,12 @@ def calculate_single_term_variance(rows, T, R):
         )
 
     both = [r for r in rows if r["call_price"] > 0 and r["put_price"] > 0]
+    zero_priced = [r["strike"] for r in rows if r["call_price"] == 0 or r["put_price"] == 0]
+    logger.debug(
+        "calculate_single_term_variance: %d/%d rows have a zero call or put price "
+        "(strikes: %s)",
+        len(zero_priced), len(rows), zero_priced,
+    )
     if not both:
         raise ValueError(
             "no strike has both a non-zero call and put price -- "
