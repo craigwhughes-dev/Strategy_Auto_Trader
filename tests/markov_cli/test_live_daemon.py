@@ -4237,7 +4237,9 @@ class TestGetCurrentIvi:
         result = live_daemon.get_current_ivi(config, daemon_state, mock.Mock())
 
         assert result == 11.1
-        assert "ivi_live_last_fetch_hour" not in daemon_state
+        # Marker is set on attempt, not just success (bf39ec5) -- a failed fetch must not
+        # retry every 60s poll; it waits out the rest of the hour before trying again.
+        assert daemon_state["ivi_live_last_fetch_hour"] == datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
 
     def test_outside_ftse_hours_skips_live_fetch_and_reads_csv(self, monkeypatch, tmp_path):
         csv_path = tmp_path / "history.csv"
