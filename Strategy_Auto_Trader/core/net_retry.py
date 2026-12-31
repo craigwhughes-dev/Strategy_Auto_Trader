@@ -22,7 +22,7 @@ T = TypeVar("T")
 
 def call_with_timeout_retry(
     fn: Callable[[], T],
-    timeout: float = 15.0,
+    timeout: float = 22.0,
     retries: int = 1,
     backoff: float = 3.0,
     is_empty: Callable[[T], bool] | None = None,
@@ -53,32 +53,36 @@ def call_with_timeout_retry(
     for attempt in range(retries + 1):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = pool.submit(fn)
+        start = time.monotonic()
         try:
             result = future.result(timeout=timeout)
+            elapsed = time.monotonic() - start
             pool.shutdown(wait=False)
             if is_empty is not None and is_empty(result):
                 if attempt < retries:
                     logger.warning(
                         f"{tag}call_with_timeout_retry: attempt {attempt + 1}/{retries + 1} "
-                        f"returned empty result, retrying"
+                        f"returned empty result in {elapsed:.1f}s, retrying"
                     )
-                    time.sleep(backoff * (attempt + 1))
+                    time.sleep(backoff * (3 ** attempt))
                     continue
                 logger.warning(
                     f"{tag}call_with_timeout_retry: attempt {attempt + 1}/{retries + 1} "
-                    f"returned empty result, giving up"
+                    f"returned empty result in {elapsed:.1f}s, giving up"
                 )
             elif attempt > 0:
                 logger.info(
-                    f"{tag}call_with_timeout_retry: succeeded on attempt {attempt + 1}/{retries + 1}"
+                    f"{tag}call_with_timeout_retry: succeeded on attempt {attempt + 1}/{retries + 1} "
+                    f"in {elapsed:.1f}s"
                 )
             return result
         except Exception as e:
+            elapsed = time.monotonic() - start
             pool.shutdown(wait=False)
             logger.warning(
                 f"{tag}call_with_timeout_retry: attempt {attempt + 1}/{retries + 1} "
-                f"failed ({type(e).__name__}: {e})"
+                f"failed after {elapsed:.1f}s ({type(e).__name__}: {e})"
             )
             if attempt < retries:
-                time.sleep(backoff * (attempt + 1))
+                time.sleep(backoff * (3 ** attempt))
     return None

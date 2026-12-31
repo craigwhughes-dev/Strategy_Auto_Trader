@@ -53,8 +53,10 @@ def test_retries_then_succeeds_logs_which_attempt(caplog):
     with caplog.at_level("INFO"):
         result = call_with_timeout_retry(_flaky, retries=2, backoff=0.01, label="^VIX")
     assert result == "ok"
-    assert any(r.message == "^VIX: call_with_timeout_retry: succeeded on attempt 2/3"
-               for r in caplog.records)
+    assert any(
+        r.message.startswith("^VIX: call_with_timeout_retry: succeeded on attempt 2/3")
+        for r in caplog.records
+    )
 
 
 def test_timeout_returns_none_without_blocking_on_slow_call():
@@ -70,6 +72,21 @@ def test_timeout_returns_none_without_blocking_on_slow_call():
 
     assert result is None
     assert elapsed < 2.0
+
+
+def test_backoff_is_exponential_not_linear(monkeypatch):
+    """3^attempt, not attempt+1 — e.g. backoff=5.0 gives 5s/15s/45s, not 5s/10s/15s."""
+    sleeps = []
+    monkeypatch.setattr(
+        "Strategy_Auto_Trader.core.net_retry.time.sleep", lambda seconds: sleeps.append(seconds)
+    )
+
+    def _always_fails():
+        raise RuntimeError("nope")
+
+    call_with_timeout_retry(_always_fails, retries=2, backoff=5.0)
+
+    assert sleeps == [5.0, 15.0]
 
 
 def test_exhausts_all_retries_before_giving_up():
